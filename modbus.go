@@ -119,6 +119,30 @@ var (
 	ErrUnexpectedParameters           = protocol.ErrUnexpectedParameters
 	ErrSunSpecModelChainInvalid       = protocol.ErrSunSpecModelChainInvalid
 	ErrSunSpecModelChainLimitExceeded = protocol.ErrSunSpecModelChainLimitExceeded
+	// ErrReentrantRequest is the error of a request made on a Client from
+	// the client's own transport code while the client waits for that code:
+	// from Config.Dialer, a method of a connection it returned, a TLS
+	// callback of Config.ConfigureTLS or the signer of TLSClientCert, during
+	// a dial or an exchange of the same client. Such a request would wait
+	// for the connection its caller is establishing or using; it fails at
+	// once instead. The client recognises it when it is made with a context
+	// derived from the one the client passed to that code (the Dialer's ctx,
+	// or tls.CertificateRequestInfo.Context() in GetClientCertificate). One
+	// it cannot recognise waits within its own context, and the request it
+	// runs in ends at its own bound (Config.DialTimeout for a dial, the
+	// connection's deadline plus 100 ms for a method of the connection) and
+	// gives the turn up. Since v1.29.0; from v1.29.0 to v1.31.0 the client
+	// also recognised the goroutine it ran that code on, by goroutine ID.
+	ErrReentrantRequest = protocol.ErrReentrantRequest
+	// ErrOutcomeUnknown is matched (errors.Is) by the error of a request
+	// whose write the client abandoned while it was still in flight: a
+	// Config.Dialer connection whose Write had not returned within the
+	// request's deadline plus 100 ms, or that Close closed while its Write
+	// ran. The request also matches ErrRequestTimedOut (or, after Close,
+	// ErrClientNotOpen). The client no longer waits for that Write, but it
+	// may still be delivered, after the requests that follow: whether the
+	// device received it, and when, is unknown. Since v1.31.0.
+	ErrOutcomeUnknown = protocol.ErrOutcomeUnknown
 )
 
 //

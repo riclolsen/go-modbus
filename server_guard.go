@@ -6,14 +6,18 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"runtime"
+	"runtime/debug"
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/adu"
 	"github.com/otfabric/go-modbus/internal/callback"
+	"github.com/otfabric/go-modbus/internal/protocol"
 )
 
 // The server calls application code in these places, each through call, on
-// the goroutine of the accept loop or of a connection:
+// the goroutine of a connection or the goroutine that reports the events of
+// the accept loop (acceptLog), never on the accept loop itself:
 //
 //   - the RequestHandler methods (safeDispatch), and the methods of the error a
 //     handler returns, which choose the answer (answerFor);
@@ -37,24 +41,53 @@ import (
 // happens.
 
 // call runs fn, application code that name names, and returns fn's error.
-// When fn does not return normally, call logs that at error level, as line()
-// followed by the value fn ended with and the stack, and returns an error that
-// describes it ("<name> did not return normally: <value>"), which the caller
-// handles as the error of that call. line is only called then.
+// When fn panics, call logs that at error level, as line() followed by the
+// value fn ended with and the stack, and returns an error that describes it
+// ("<name> did not return normally: <value>"), which the caller handles as
+// the error of that call. line is only called then.
+//
+// When fn calls runtime.Goexit, nothing can stop the goroutine from ending:
+// call logs it the same way and the goroutine goes on ending, through the
+// deferred functions of its callers. Those release what the goroutine holds
+// and report the outcome with ErrCallbackExited; nothing after the call runs.
 func (ms *Server) call(name string, line func() string, fn func() error) error {
+	returned := false
+	defer func() {
+		if !returned {
+			ms.logger.Errorf("%s: runtime.Goexit\n%s", line(), debug.Stack())
+		}
+	}()
 	fail, err := callback.Run(name, fn)
+	returned = true
 	if fail != nil {
 		ms.logger.Errorf("%s: %v\n%s", line(), fail.Value, fail.Stack)
 	}
 	return err
 }
 
-// reportRejected reports sock, the connection id closed for reason, to
-// ConnectionMetrics.OnConnectionRejected and then, unless a Shutdown was
-// called from it, to ServerConnectionMetrics, when ServerConfig.Metrics
-// implements them, through call: a method that does not return normally is
-// logged, and the server goes on as if it had returned.
-func (ms *Server) reportRejected(share *runShare, sock net.Conn, id ConnectionID, reason RejectReason) {
+// ErrCallbackExited is the error of what ends when a callback of the server
+// (a handler method, an authorizer, ServerConfig.AllowClient, a method of
+// ServerConfig.Metrics, the Logger, ServerConfig.PDUTap) calls
+// runtime.Goexit: it ends the goroutine the server called it on, which
+// nothing can prevent. The server then releases what that goroutine held and
+// reports the outcome with this error: ConnectionCloseMetrics and
+// ServerConnectionMetrics report the connection closed with
+// CloseCallbackExited, AuthorizationDecisionMetrics a decision that Failed,
+// ServerMetrics.OnError the request in progress. Since v1.24.0.
+//
+// On the client, it is the error of a method of a Config.Dialer connection
+// that called runtime.Goexit on the goroutine the client runs it on, and of
+// the request that used it (since v1.30.0), and of a Config.Dialer that
+// called it during the re-dial of the single connection (since v1.31.0).
+var ErrCallbackExited = protocol.ErrCallbackExited
+
+// reportRejected reports sock, the connection id closed for reason (err,
+// when not nil, says why), to ConnectionMetrics.OnConnectionRejected and
+// then, unless a Shutdown was called from it, to ServerConnectionMetrics,
+// when ServerConfig.Metrics implements them, through call: a method that
+// does not return normally is logged, and the server goes on as if it had
+// returned.
+func (ms *Server) reportRejected(share *runShare, sock net.Conn, id ConnectionID, reason RejectReason, err error) {
 	addr := sock.RemoteAddr().String()
 	ms.reportRejectedAddr(addr, reason)
 	if share.released.Load() {
@@ -63,7 +96,7 @@ func (ms *Server) reportRejected(share *runShare, sock net.Conn, id ConnectionID
 	ms.reportServerConn(ServerConnectionEvent{
 		Kind: ServerConnectionRejected, ConnectionID: id,
 		RemoteAddr: addr, LocalAddr: addrString(sock.LocalAddr()),
-		RejectReason: reason,
+		RejectReason: reason, Err: err,
 	})
 }
 
@@ -94,20 +127,30 @@ func (ms *Server) reportRejectedAddr(addr string, reason RejectReason) {
 }
 
 // allowClient asks ServerConfig.AllowClient, through call, whether to serve an
-// accepted connection: true when it is not set, false when it does not return
-// normally.
-func (ms *Server) allowClient(sock net.Conn) bool {
-	if ms.conf.AllowClient == nil {
-		return true
-	}
-	allowed := false
-	_ = ms.call("ServerConfig.AllowClient", func() string {
-		return fmt.Sprintf("ServerConfig.AllowClient for %s did not return normally", sock.RemoteAddr())
-	}, func() error {
-		allowed = ms.conf.AllowClient.AllowClient(sock.RemoteAddr())
-		return nil
+// accepted connection (which is set): false when it does not return
+// normally. It waits for it at most ServerConfig.AllowClientTimeout: false,
+// with why matching ErrDecisionTimedOut, when it has not returned by then, and
+// the call, which goes on, is recorded in dec. One that ends its goroutine
+// (runtime.Goexit) ends the caller's too, as it did when it ran there.
+func (ms *Server) allowClient(sock net.Conn, dec *connDecisions) (allowed bool, why error) {
+	remote := sock.RemoteAddr()
+	ok := false
+	c, why := ms.allowHook.decide(func() {
+		_ = ms.call("ServerConfig.AllowClient", func() string {
+			return fmt.Sprintf("ServerConfig.AllowClient for %s did not return normally", remote)
+		}, func() error {
+			ok = ms.conf.AllowClient.AllowClient(remote)
+			return nil
+		})
 	})
-	return allowed
+	if why != nil {
+		dec.abandon(c)
+		return false, why
+	}
+	if c.exited {
+		runtime.Goexit()
+	}
+	return ok, nil
 }
 
 // reportOpened and reportClosed call ConnectionLifecycleMetrics.OnConnectionOpened

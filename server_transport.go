@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"sync"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/otfabric/go-modbus/internal/adu"
 	"github.com/otfabric/go-modbus/internal/connid"
+	"github.com/otfabric/go-modbus/internal/deferred"
+	"github.com/otfabric/go-modbus/internal/logging"
 	inttrans "github.com/otfabric/go-modbus/internal/transport"
 )
 
@@ -43,15 +46,13 @@ func nextAcceptBackoff(prev time.Duration) time.Duration {
 // acceptTCPClients accepts new client connections for one Start..Stop cycle, as
 // long as the configured connection limit allows it.
 //
-// The goroutine runs the application's code: ServerConfig.AllowClient, the
-// Logger, and the ConnectionMetrics of a connection it closes. It starts the goroutine of a
-// connection it admits before any of that, so that a Shutdown called there,
-// which waits for that goroutine, does not wait for a goroutine that only its
-// caller would start.
+// The accept loop runs no application code. A connection it admits takes its
+// slot (MaxClients, MaxClientsPerHost) here and is handed to its own
+// goroutine, which asks ServerConfig.AllowClient before anything is read. The
+// refusals it decides here and the Accept calls that fail are logged and
+// reported through run.log, which never waits for the application.
 func (ms *Server) acceptTCPClients(run *serverRun) {
-	share := ms.join(run, nil)
-	defer share.done()
-	defer ms.leave(run)
+	defer run.wg.Done()
 	var backoff time.Duration
 	for {
 		sock, err := run.listener.Accept()
@@ -60,13 +61,10 @@ func (ms *Server) acceptTCPClients(run *serverRun) {
 				return
 			}
 			backoff = nextAcceptBackoff(backoff)
-			ms.logger.Warningf("failed to accept client connection (next attempt in %v): %v", backoff, err)
-			ms.emitAcceptError(run, err, backoff)
-			ms.reportAcceptError(err, backoff)
-			if share.released.Load() {
-				// A Shutdown called from OnAcceptError.
-				return
+			if run.events != nil {
+				ms.emitAcceptError(run, err, backoff)
 			}
+			ms.acceptFailedf(run, err, backoff, "failed to accept client connection (next attempt in %v): %v", backoff, err)
 			// The wait ends early when the server stops.
 			timer := time.NewTimer(backoff)
 			select {
@@ -78,124 +76,145 @@ func (ms *Server) acceptTCPClients(run *serverRun) {
 			continue
 		}
 		backoff = 0
-		id := ConnectionID(connid.Next())
-		// end reports the outcome of sock to the security events once: below,
-		// from the connection's goroutine, from the eviction of its handshake,
-		// or from a Shutdown that a callback of this loop calls before then
-		// (runShare.final). Nil when the run reports no events.
-		var end *connEnd
-		if run.events != nil {
-			end = &connEnd{}
-			ms.emitAccepted(run, uint64(id), sock)
-			share.setFinal(func() {
-				end.do(func() { ms.emitUnserved(run, uint64(id), sock, "closed unserved: the server is stopping", nil) })
-			})
-		}
-
-		allowed := ms.allowClient(sock)
-		if share.released.Load() {
-			// A Shutdown called from AllowClient: no further callback.
-			_ = sock.Close()
-			return
-		}
-		if !allowed {
-			addr := sock.RemoteAddr().String()
-			ms.logger.Warningf("rejecting %v: not allowed", addr)
-			_ = sock.Close()
-			end.do(func() { ms.emitRefused(run, uint64(id), sock, RejectNotAllowed) })
-			ms.reportRejected(share, sock, id, RejectNotAllowed)
-			if share.released.Load() {
-				return
-			}
-			continue
-		}
-
-		accepted, refused, perHost := false, false, false
-		var evicted net.Conn
-		var evictedID ConnectionID
-		var evictedEnd *connEnd
-		ms.lock.Lock()
-		// ms.run != run once the server has been stopped (and maybe started again).
-		if ms.started && ms.run == run {
-			host := remoteHost(sock)
-			if ms.conf.MaxClientsPerHost > 0 && ms.hostClientsLocked(host) >= ms.conf.MaxClientsPerHost {
-				// Refused before MaxClients is looked at: it evicts nobody.
-				perHost = true
-			} else if uint(len(ms.tcpClients)) >= ms.conf.MaxClients && ms.transportType == modbusTCPOverTLS {
-				evicted, evictedID, evictedEnd = ms.evictPendingTLSLocked(host)
-			}
-			if perHost {
-				refused = true
-			} else if uint(len(ms.tcpClients)) < ms.conf.MaxClients {
-				ms.tcpClients = append(ms.tcpClients, sock)
-				if ms.transportType == modbusTCPOverTLS {
-					ms.tlsPending = append(ms.tlsPending, sock)
-					if ms.pendingIDs == nil {
-						ms.pendingIDs = make(map[net.Conn]ConnectionID)
-					}
-					ms.pendingIDs[sock] = id
-					if end != nil {
-						if ms.pendingEnds == nil {
-							ms.pendingEnds = make(map[net.Conn]*connEnd)
-						}
-						ms.pendingEnds[sock] = end
-					}
-				}
-				accepted = true
-				// Registered under the lock: Shutdown clears started under the same lock before
-				// it waits, so this Add can never run concurrently with its Wait.
-				run.wg.Add(1)
-			} else {
-				refused = true
-			}
-		}
-		ms.lock.Unlock()
-
-		if accepted {
-			// Its goroutine reports its end.
-			share.setFinal(nil)
-			go ms.handleTCPClient(run, sock, id, end)
-		}
-		if evicted != nil {
-			// Its handshake fails and its goroutine ends.
-			addr := evicted.RemoteAddr().String()
-			ms.logger.Warningf("max. number of concurrent connections reached, "+
-				"closing %v (TLS handshake not completed) for %v",
-				addr, sock.RemoteAddr())
-			_ = evicted.Close()
-			evictedEnd.do(func() { ms.emitRefused(run, uint64(evictedID), evicted, RejectTLSHandshakeEvicted) })
-			ms.reportRejected(share, evicted, evictedID, RejectTLSHandshakeEvicted)
-		}
-		if !accepted {
-			addr := sock.RemoteAddr().String()
-			reason := RejectMaxClients
-			if perHost {
-				reason = RejectPerHostLimit
-				ms.logger.Warningf("max. number of concurrent connections "+
-					"per host reached, rejecting %v", addr)
-			} else {
-				ms.logger.Warningf("max. number of concurrent connections "+
-					"reached, rejecting %v", addr)
-			}
-			_ = sock.Close()
-			if refused {
-				end.do(func() { ms.emitRefused(run, uint64(id), sock, reason) })
-				ms.reportRejected(share, sock, id, reason)
-			} else {
-				// Accepted while the server was stopping.
-				end.do(func() { ms.emitUnserved(run, uint64(id), sock, "closed unserved: the server is stopping", nil) })
-			}
-		}
-		if share.released.Load() {
-			// A Shutdown called above, on this goroutine.
-			return
-		}
+		ms.admit(run, sock)
 	}
 }
 
-// remoteHost returns the host part of the remote address of conn, the whole
-// address if it has none.
-func remoteHost(conn net.Conn) string {
+// admit gives sock, a connection the accept loop of run accepted, its slot
+// and its goroutine, or closes it and reports the refusal.
+//
+// While a slot is free a connection is admitted, whatever its source holds.
+// When every slot is taken, a connection that would start an admission
+// (AllowClient, the TLS handshake) and whose source holds fewer than its
+// share (MaxPendingPerHost) replaces a connection of the source that holds
+// the most above its share: the newest of those still waiting for their
+// turn, which never ran the application's code (see evictOverShareLocked).
+// When no source holds more than its share, a tcp+tls connection replaces
+// the oldest handshake, as before v1.28.0 (see evictPendingTLSLocked).
+func (ms *Server) admit(run *serverRun, sock net.Conn) {
+	id := ConnectionID(connid.Next())
+	var end *connEnd
+	if run.events != nil {
+		end = &connEnd{}
+		ms.emitAccepted(run, uint64(id), sock)
+	}
+	accepted, perHost, stopping := false, false, false
+	var sc *serverConn
+	var share *runShare
+	var evicted net.Conn
+	var evictedID ConnectionID
+	var evictedCancel context.CancelCauseFunc
+	var evictedEnd *connEnd
+	evictedReason := RejectTLSHandshakeEvicted
+	ms.lock.Lock()
+	// ms.run != run once the server has been stopped (and maybe started again).
+	if ms.started && ms.run == run {
+		host := sourceOf(sock)
+		// A plain tcp connection without AllowClient is admitted here.
+		admitting := ms.transportType == modbusTCPOverTLS || ms.conf.AllowClient != nil
+		limit := ms.pendingLimit()
+		full := uint(len(ms.tcpClients)) >= ms.conf.MaxClients
+		switch {
+		case ms.conf.MaxClientsPerHost > 0 && ms.hostClientsLocked(host) >= ms.conf.MaxClientsPerHost:
+			// Refused before MaxClients is looked at: it evicts nobody.
+			perHost = true
+		case !full || !admitting:
+		case limit > 0 && ms.pendingClientsLocked(host) >= limit:
+			// Its source holds its share: it replaces nobody.
+			perHost = true
+		default:
+			if limit > 0 {
+				evicted, evictedID, evictedCancel, evictedEnd = ms.evictOverShareLocked()
+				if evicted != nil && ms.transportType == modbusTCP {
+					evictedReason = RejectAdmissionEvicted
+				}
+			}
+			if evicted == nil && ms.transportType == modbusTCPOverTLS && ms.evictedHandshakes < ms.conf.MaxClients {
+				// A connection closed to make room stays counted until its
+				// goroutine ends: at the bound, a new connection is refused.
+				evicted, evictedID, evictedCancel, evictedEnd = ms.evictPendingTLSLocked(host)
+			}
+		}
+		if !perHost && uint(len(ms.tcpClients)) < ms.conf.MaxClients {
+			ms.tcpClients = append(ms.tcpClients, sock)
+			if ms.transportType == modbusTCPOverTLS {
+				ms.tlsPending = append(ms.tlsPending, sock)
+				if ms.pendingIDs == nil {
+					ms.pendingIDs = make(map[net.Conn]ConnectionID)
+				}
+				ms.pendingIDs[sock] = id
+			}
+			ms.admitSeq++
+			sc = &serverConn{conn: sock, id: id, source: host, seq: ms.admitSeq, end: end}
+			if admitting {
+				ms.beginAdmissionLocked(sc, limit)
+			}
+			if ms.conns == nil {
+				ms.conns = make(map[ConnectionID]*serverConn)
+			}
+			ms.conns[id] = sc
+			accepted = true
+			// Registered under the lock: Shutdown clears started under the same lock before
+			// it waits, so this Add can never run concurrently with its Wait.
+			share = run.wg.newShare()
+			if end != nil {
+				share.setFinal(func() {
+					ms.lock.Lock()
+					evicted := sc.evicted
+					ms.lock.Unlock()
+					if !evicted {
+						end.do(func() { ms.emitUnserved(run, uint64(id), sock, "closed unserved: the server is stopping", nil) })
+					}
+				})
+			}
+		}
+	} else {
+		stopping = true
+	}
+	ms.lock.Unlock()
+
+	if accepted {
+		go ms.handleTCPClient(run, share, sock, id, sc)
+	}
+	if evicted != nil {
+		// Its admission fails and its goroutine ends.
+		if evictedCancel != nil {
+			// Ends the handshake's context, which its callbacks see, and
+			// the wait for its turn.
+			evictedCancel(errHandshakeEvicted)
+		}
+		_ = evicted.SetDeadline(time.Now())
+		_ = evicted.Close()
+		evictedEnd.do(func() { ms.emitRefused(run, uint64(evictedID), evicted, evictedReason) })
+		ms.acceptRefused(run, evicted, evictedID, evictedReason,
+			"max. number of concurrent connections reached, closing %v (admission not completed) for %v",
+			addrString(evicted.RemoteAddr()), addrString(sock.RemoteAddr()))
+	}
+	if accepted {
+		return
+	}
+	addr := addrString(sock.RemoteAddr())
+	_ = sock.Close()
+	switch {
+	case stopping:
+		end.do(func() { ms.emitUnserved(run, uint64(id), sock, "closed unserved: the server is stopping", nil) })
+	case perHost:
+		end.do(func() { ms.emitRefused(run, uint64(id), sock, RejectPerHostLimit) })
+		ms.acceptRefused(run, sock, id, RejectPerHostLimit,
+			"max. number of concurrent connections per host reached, rejecting %v", addr)
+	default:
+		end.do(func() { ms.emitRefused(run, uint64(id), sock, RejectMaxClients) })
+		ms.acceptRefused(run, sock, id, RejectMaxClients,
+			"max. number of concurrent connections reached, rejecting %v", addr)
+	}
+}
+
+// sourceOf returns the source of conn that ServerConfig.MaxClientsPerHost
+// counts by: an IPv4 address (an IPv4-mapped IPv6 address included), or the
+// /64 prefix of an IPv6 address, without its zone. A remote address that is
+// not an IP address is its own source, its port included when it has no
+// host part.
+func sourceOf(conn net.Conn) string {
 	addr := conn.RemoteAddr()
 	if addr == nil {
 		return ""
@@ -204,15 +223,164 @@ func remoteHost(conn net.Conn) string {
 	if err != nil {
 		return addr.String()
 	}
-	return host
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	ip = ip.WithZone("").Unmap()
+	if ip.Is4() {
+		return ip.String()
+	}
+	return netip.PrefixFrom(ip, 64).Masked().String()
+}
+
+// pendingLimit returns the share of one source (see
+// ServerConfig.MaxPendingPerHost), 0 for no limit.
+func (ms *Server) pendingLimit() uint {
+	switch n := ms.conf.MaxPendingPerHost; n {
+	case UnlimitedPendingPerHost:
+		return 0
+	case 0:
+		return max(1, ms.conf.MaxClients/defaultPendingShare)
+	default:
+		return n
+	}
+}
+
+// pendingClientsLocked returns the number of connections source holds in
+// admission: those of tcpClients in admission, and those closed to make room
+// for a newer one whose goroutine has not ended. ms.lock must be held.
+func (ms *Server) pendingClientsLocked(source string) uint {
+	return ms.admittingBySource[source] + ms.evictedBySource[source]
+}
+
+// beginAdmissionLocked records that sc, a connection just admitted, is in
+// admission. It starts at once while its source runs fewer than limit
+// admissions, those of its connections closed to make room included (all
+// when limit is 0); else it waits for its turn, which keeps the
+// application's code that one source runs at once (AllowClient, the TLS
+// handshake), also on goroutines that outlive their slot, within its share.
+// ms.lock must be held.
+func (ms *Server) beginAdmissionLocked(sc *serverConn, limit uint) {
+	sc.admitting = true
+	addCount(&ms.admittingBySource, sc.source)
+	if limit == 0 || ms.runningBySource[sc.source]+ms.evictedBySource[sc.source] < limit {
+		sc.running = true
+		addCount(&ms.runningBySource, sc.source)
+		return
+	}
+	sc.start = make(chan struct{})
+	if ms.waitingBySource == nil {
+		ms.waitingBySource = make(map[string][]*serverConn)
+	}
+	ms.waitingBySource[sc.source] = append(ms.waitingBySource[sc.source], sc)
+}
+
+// endAdmissionLocked ends the admission of sc, if it is in admission, and
+// starts the next connection of its source that waits for its turn. ms.lock
+// must be held.
+func (ms *Server) endAdmissionLocked(sc *serverConn) {
+	if !sc.admitting {
+		return
+	}
+	sc.admitting = false
+	dropCount(ms.admittingBySource, sc.source)
+	if sc.running {
+		sc.running = false
+		dropCount(ms.runningBySource, sc.source)
+	} else {
+		q := ms.waitingBySource[sc.source]
+		for i, w := range q {
+			if w == sc {
+				q = append(q[:i], q[i+1:]...)
+				break
+			}
+		}
+		if len(q) == 0 {
+			delete(ms.waitingBySource, sc.source)
+		} else {
+			ms.waitingBySource[sc.source] = q
+		}
+	}
+	ms.startWaitingLocked(sc.source)
+}
+
+// startWaitingLocked starts, oldest first, the connections of source that
+// wait for their turn, while their source runs fewer admissions than its
+// share. ms.lock must be held.
+func (ms *Server) startWaitingLocked(source string) {
+	limit := ms.pendingLimit()
+	q := ms.waitingBySource[source]
+	for len(q) > 0 && (limit == 0 || ms.runningBySource[source]+ms.evictedBySource[source] < limit) {
+		sc := q[0]
+		q = q[1:]
+		sc.running = true
+		addCount(&ms.runningBySource, source)
+		close(sc.start)
+	}
+	if len(q) == 0 {
+		delete(ms.waitingBySource, source)
+	} else {
+		ms.waitingBySource[source] = q
+	}
+}
+
+// evictOverShareLocked makes room for a new connection, from a source below
+// its share, when every MaxClients slot is taken: it removes from tcpClients
+// the newest connection still waiting for its turn of the source that holds
+// the most connections in admission above its share (the newest such
+// connection on a tie), and returns it with the function that cancels its
+// context (nil when its goroutine has not made it yet: the goroutine then
+// cancels it itself), for the caller to close. A source has connections
+// waiting exactly when it holds more than its share (see
+// beginAdmissionLocked and startWaitingLocked); they never ran the
+// application's code: the goroutine of the one removed ends as soon as its
+// context does, and it is not counted after that. It returns nil when no
+// source holds more than its share. ms.lock must be held.
+func (ms *Server) evictOverShareLocked() (net.Conn, ConnectionID, context.CancelCauseFunc, *connEnd) {
+	var victim *serverConn
+	var most uint
+	for source, q := range ms.waitingBySource {
+		n := ms.pendingClientsLocked(source)
+		newest := q[len(q)-1]
+		if victim == nil || n > most || (n == most && newest.seq > victim.seq) {
+			victim, most = newest, n
+		}
+	}
+	if victim == nil {
+		return nil, 0, nil, nil
+	}
+	ms.dropPendingLocked(victim.conn)
+	ms.removeTCPClientLocked(victim.conn)
+	victim.evicted = true
+	ms.endAdmissionLocked(victim)
+	delete(ms.conns, victim.id)
+	return victim.conn, victim.id, victim.cancel, victim.end
+}
+
+// addCount adds one to (*counts)[key], making the map when it is nil.
+func addCount(counts *map[string]uint, key string) {
+	if *counts == nil {
+		*counts = make(map[string]uint)
+	}
+	(*counts)[key]++
+}
+
+// dropCount takes one from counts[key], removing the key at zero.
+func dropCount(counts map[string]uint, key string) {
+	if n := counts[key]; n > 1 {
+		counts[key] = n - 1
+	} else {
+		delete(counts, key)
+	}
 }
 
 // hostClientsLocked returns the number of connections in tcpClients (those
-// still handshaking included) whose remote host is host. ms.lock must be held.
-func (ms *Server) hostClientsLocked(host string) uint {
+// still in admission included) whose source is source. ms.lock must be held.
+func (ms *Server) hostClientsLocked(source string) uint {
 	var n uint
 	for _, c := range ms.tcpClients {
-		if remoteHost(c) == host {
+		if sourceOf(c) == source {
 			n++
 		}
 	}
@@ -230,20 +398,39 @@ func (ms *Server) hostClientsLocked(host string) uint {
 // mostly displace one another rather than clients from other hosts. A host
 // that already has as many pending connections as any other displaces its own
 // oldest one; a host with fewer displaces the oldest of a host with more.
-// It also returns the victim's ConnectionID and the connEnd of its security
-// events (nil without). ms.lock must be held.
-func (ms *Server) evictPendingTLSLocked(host string) (net.Conn, ConnectionID, *connEnd) {
+// It also returns the victim's ConnectionID, and the function that cancels
+// its context (nil when its goroutine has not made it yet: the goroutine
+// then cancels it itself). The victim stays counted in evictedHandshakes
+// until its goroutine ends. ms.lock must be held.
+func (ms *Server) evictPendingTLSLocked(host string) (net.Conn, ConnectionID, context.CancelCauseFunc, *connEnd) {
 	i := pickPendingVictim(ms.tlsPending, host)
 	if i < 0 {
-		return nil, 0, nil
+		return nil, 0, nil, nil
 	}
 	victim := ms.tlsPending[i]
 	id := ms.pendingIDs[victim]
-	end := ms.pendingEnds[victim]
 	ms.dropPendingLocked(victim)
 	ms.removeTCPClientLocked(victim)
-	return victim, id, end
+	var cancel context.CancelCauseFunc
+	var end *connEnd
+	if sc := ms.conns[id]; sc != nil {
+		end = sc.end
+		sc.evicted = true
+		cancel = sc.cancel
+		// It started its admission (see admit): out of its slot, it stays
+		// counted, also against its source, until its goroutine ends.
+		sc.lingering = true
+		ms.evictedHandshakes++
+		addCount(&ms.evictedBySource, sc.source)
+		ms.endAdmissionLocked(sc)
+	}
+	delete(ms.conns, id)
+	return victim, id, cancel, end
 }
+
+// errHandshakeEvicted is the cause of the context of a connection closed
+// during its TLS handshake to make room for a newer one.
+var errHandshakeEvicted = fmt.Errorf("%w: closed during its TLS handshake to make room for a newer connection", ErrConnectionEnded)
 
 // pickPendingVictim returns the index in pending (oldest first) of the
 // connection evictPendingTLSLocked removes for a new connection from host, -1
@@ -254,7 +441,7 @@ func pickPendingVictim(pending []net.Conn, host string) int {
 	}
 	counts := make(map[string]int, len(pending))
 	for _, c := range pending {
-		counts[remoteHost(c)]++
+		counts[sourceOf(c)]++
 	}
 	most := 0
 	for _, n := range counts {
@@ -265,14 +452,14 @@ func pickPendingVictim(pending []net.Conn, host string) int {
 		// The host whose oldest pending connection is the oldest among the
 		// hosts with the most of them.
 		for _, c := range pending {
-			if h := remoteHost(c); counts[h] == most {
+			if h := sourceOf(c); counts[h] == most {
 				target = h
 				break
 			}
 		}
 	}
 	for i, c := range pending {
-		if remoteHost(c) == target {
+		if sourceOf(c) == target {
 			return i
 		}
 	}
@@ -292,13 +479,15 @@ func (ms *Server) removeTCPClientLocked(conn net.Conn) {
 }
 
 // handshakeDoneLocked records that the TLS handshake of sock completed, and
-// replaces it with tlsSock in tcpClients. It reports false if sock was evicted
-// meanwhile (it is then no longer counted, and must not be served). ms.lock
-// must be held.
-func (ms *Server) handshakeDoneLocked(sock net.Conn, tlsSock *tls.Conn) bool {
+// replaces it with tlsSock in tcpClients and in sc. It reports false if sock
+// was evicted meanwhile (it is then no longer counted, and must not be
+// served). ms.lock must be held.
+func (ms *Server) handshakeDoneLocked(sock net.Conn, tlsSock *tls.Conn, sc *serverConn) bool {
 	if !ms.dropPendingLocked(sock) {
 		return false
 	}
+	sc.conn = tlsSock
+	ms.endAdmissionLocked(sc)
 	for i := range ms.tcpClients {
 		if ms.tcpClients[i] == sock {
 			ms.tcpClients[i] = tlsSock
@@ -320,7 +509,6 @@ func (ms *Server) dropPendingLocked(sock net.Conn) bool {
 		if c == sock {
 			ms.tlsPending = append(ms.tlsPending[:i], ms.tlsPending[i+1:]...)
 			delete(ms.pendingIDs, sock)
-			delete(ms.pendingEnds, sock)
 			return true
 		}
 	}
@@ -335,23 +523,158 @@ func (ms *Server) dropPendingLocked(sock net.Conn) bool {
 // The connection's goroutines (this one and the reader of serveConn) hold
 // one count of run.wg between them, which a Shutdown called on either gives
 // back (see runShare).
-//
-// end reports the connection's outcome to the security events (nil when the
-// run reports none).
-func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID, end *connEnd) {
-	share := ms.join(run, nil)
+func (ms *Server) handleTCPClient(run *serverRun, share *runShare, sock net.Conn, id ConnectionID, sc *serverConn) {
 	defer share.done()
-	defer ms.leave(run)
+	end := sc.end
+	// A connection closed to make room for a newer one is counted until its
+	// goroutine ends (see evictPendingTLSLocked).
+	defer func() {
+		ms.lock.Lock()
+		if sc.lingering {
+			ms.evictedHandshakes--
+			dropCount(ms.evictedBySource, sc.source)
+			ms.startWaitingLocked(sc.source)
+		}
+		ms.lock.Unlock()
+	}()
 
-	connCtx, connCancel := context.WithCancel(run.ctx)
-	defer connCancel()
-	st := connState{id: id, localAddr: addrString(sock.LocalAddr())}
+	connCtx, connCancel := context.WithCancelCause(run.ctx)
+	// A connection that ends without an earlier cause (a failed handshake,
+	// one refused by ConnectionAuthorizer) ends with ErrConnectionEnded.
+	defer connCancel(ErrConnectionEnded)
+	ms.lock.Lock()
+	sc.cancel = connCancel
+	if sc.closed.Load() {
+		// Closed by Server.CloseConnection before its context existed.
+		connCancel(ErrConnectionClosed)
+	}
+	if sc.evicted {
+		// Closed to make room for a newer connection before its context
+		// existed.
+		connCancel(errHandshakeEvicted)
+	}
+	ms.lock.Unlock()
+	// dec holds the decision calls the connection stopped waiting for: its
+	// slot is given back once they have returned.
+	dec := &connDecisions{}
+	st := connState{id: id, localAddr: addrString(sock.LocalAddr()), run: run, share: share, sc: sc, dec: dec}
 
-	var err error
-	var clientRole string
+	// The socket is closed and the connection's slot given back however this
+	// goroutine ends, also when a callback on it calls runtime.Goexit (see
+	// call). asking: ServerConfig.AllowClient is being asked about the
+	// connection; deciding: ServerConfig.ConnectionAuthorizer is. One that
+	// exits refuses it, reported as rejected.
 	var tlsSock *tls.Conn
+	asking, deciding := false, false
+	var rejected ServerConnectionEvent
+	defer func() {
+		reportAsking := asking && !share.released.Load() && connCtx.Err() == nil
+		if tlsSock != nil {
+			_ = tlsSock.Close()
+		}
+		_ = sock.Close()
+		if reportAsking {
+			end.do(func() { ms.emitRefused(run, uint64(id), sock, RejectNotAllowed) })
+			ms.reportRejected(share, sock, id, RejectNotAllowed, nil)
+		}
+		if deciding && !share.released.Load() {
+			rejected.Err = &connNotAuthorizedError{cause: fmt.Errorf("%w: %w", errConnectionAuthorizerFailed, ErrCallbackExited)}
+			ms.emitNotAuthorized(run, st.ev, rejected.Err)
+			ms.reportRejectedConn(share, rejected)
+		}
+		if end != nil {
+			ms.lock.Lock()
+			evicted := sc.evicted
+			ms.lock.Unlock()
+			if !evicted {
+				end.do(func() {
+					detail := "closed before serving a request"
+					switch context.Cause(connCtx) {
+					case ErrServerStopped:
+						detail = "closed unserved: the server is stopping"
+					case ErrConnectionClosed:
+						detail = "closed unserved by the application"
+					}
+					ms.emitUnserved(run, uint64(id), sock, detail, context.Cause(connCtx))
+				})
+			}
+		}
+		// A decision call the connection stopped waiting for still runs:
+		// its context ends now, and the connection keeps its slot, and its
+		// share of the server's cycle, until the call returns.
+		connCancel(ErrConnectionEnded)
+		dec.wait()
+		ms.lock.Lock()
+		ms.endAdmissionLocked(sc)
+		ms.dropPendingLocked(sock)
+		ms.removeTCPClientLocked(sock)
+		if tlsSock != nil {
+			ms.removeTCPClientLocked(tlsSock)
+		}
+		delete(ms.conns, id)
+		ms.lock.Unlock()
+	}()
 
-	effectiveConn := net.Conn(sock)
+	if sc.start != nil {
+		// Its source runs its share of admissions: it waits for its turn,
+		// or until it is closed (to make room for a newer connection, by
+		// CloseConnection, or because the server stops).
+		select {
+		case <-sc.start:
+		case <-connCtx.Done():
+			ms.lock.Lock()
+			evicted := sc.evicted
+			ms.lock.Unlock()
+			if evicted {
+				// Reported as evicted; it ran, and runs, no application
+				// code.
+				return
+			}
+			if ms.conf.AllowClient != nil {
+				// As if AllowClient had been asked: whatever it answered,
+				// the connection is not served and not reported again.
+				return
+			}
+			// On tcp+tls the handshake, with its context ended, runs no
+			// callback and is reported failed, as for any connection
+			// closed before its handshake began.
+		}
+	}
+
+	if ms.conf.AllowClient != nil {
+		// Before anything is read, while the connection holds its slot.
+		asking = true
+		allowed, why := ms.allowClient(sock, dec)
+		asking = false
+		if share.released.Load() {
+			// A Shutdown called from AllowClient: no further callback.
+			return
+		}
+		if connCtx.Err() != nil {
+			// The server stopped, the application closed the connection or
+			// it was closed to make room for a newer one (reported then)
+			// while AllowClient was asked: whatever it answered, the
+			// connection is not served and not reported again.
+			return
+		}
+		if !allowed {
+			end.do(func() { ms.emitRefused(run, uint64(id), sock, RejectNotAllowed) })
+			if why != nil {
+				ms.logger.Warningf("rejecting %v: not allowed: %v", sock.RemoteAddr(), why)
+			} else {
+				ms.logger.Warningf("rejecting %v: not allowed", sock.RemoteAddr())
+			}
+			_ = sock.Close()
+			ms.reportRejected(share, sock, id, RejectNotAllowed, why)
+			return
+		}
+	}
+	if ms.transportType == modbusTCP {
+		// Admitted: AllowClient allowed it, or there is none.
+		ms.lock.Lock()
+		ms.endAdmissionLocked(sc)
+		ms.lock.Unlock()
+	}
 
 	switch ms.transportType {
 	case modbusTCP:
@@ -362,34 +685,15 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 			sock.RemoteAddr().String(), "")
 
 	case modbusTCPOverTLS:
-		var roleErr error
-		// handshook: the handshake completed and the connection kept its slot.
-		// An evicted connection, neither pending nor handshook, was reported
-		// by its eviction.
-		handshook := false
-		if end != nil {
-			// Until it is served, a connection whose handshake a Shutdown
-			// called on this goroutine ends was not served.
-			share.setFinal(func() {
-				ms.lock.Lock()
-				evicted := !handshook && !ms.isPendingLocked(sock)
-				ms.lock.Unlock()
-				if !evicted {
-					end.do(func() {
-						ms.emitUnserved(run, uint64(id), sock, "the TLS handshake ended: the server is stopping", nil)
-					})
-				}
-			})
-		}
 		start := time.Now()
-		tlsSock, clientRole, roleErr, err = ms.startTLS(sock)
+		hs, clientRole, roleErr, err := ms.startTLS(connCtx, sock)
+		tlsSock = hs
 		handshakeTime := time.Since(start)
 		ms.reportTLSHandshake(id, sock, tlsSock, handshakeTime, clientRole, roleErr, err)
 		admitted := false
 		if err == nil {
 			ms.lock.Lock()
-			admitted = ms.handshakeDoneLocked(sock, tlsSock)
-			handshook = admitted
+			admitted = ms.handshakeDoneLocked(sock, tlsSock, sc)
 			ms.lock.Unlock()
 		}
 		switch {
@@ -412,13 +716,10 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 			}
 		case share.released.Load():
 			// A Shutdown called from OnTLSHandshake: no further callback.
-			effectiveConn = tlsSock
 		case !admitted:
 			// Closed to make room for a newer connection while the
 			// handshake was completing.
-			_ = tlsSock.Close()
 		default:
-			effectiveConn = tlsSock
 			// connCancel cancels the parent, and with it this context.
 			st.roleErr = roleErr
 			state := tlsSock.ConnectionState()
@@ -426,24 +727,37 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 			ms.finalClosed(run, share, st.ev)
 			ctx := withConn(connCtx, st)
 			if ms.conf.ConnectionAuthorizer != nil {
-				authErr := ms.authorizeConnection(ctx, id, tlsSock, handshakeTime, clientRole, roleErr)
+				rejected = ServerConnectionEvent{
+					Kind: ServerConnectionRejected, ConnectionID: id,
+					RemoteAddr: addrString(sock.RemoteAddr()), LocalAddr: st.localAddr,
+					Role: clientRole, RoleErr: roleErr,
+					RejectReason: RejectNotAuthorized,
+				}
+				deciding = true
+				authErr := ms.authorizeConnection(ctx, dec, id, tlsSock, handshakeTime, clientRole, roleErr)
+				deciding = false
 				if share.released.Load() {
 					// A Shutdown called from the authorizer: no further
 					// callback, and the connection is not served.
 					break
 				}
+				if authErr == nil && st.decisionEnded() {
+					// Allowed once the server had stopped or the
+					// application had closed the connection: refused.
+					authErr = &connNotAuthorizedError{cause: ErrDecisionEnded}
+				}
 				if authErr != nil {
 					ms.logger.Warningf("rejecting %v: %v", sock.RemoteAddr(), authErr)
 					_ = tlsSock.Close()
+					rejected.Err = authErr
 					ms.emitNotAuthorized(run, st.ev, authErr)
-					ms.reportRejectedConn(share, ServerConnectionEvent{
-						Kind: ServerConnectionRejected, ConnectionID: id,
-						RemoteAddr: addrString(sock.RemoteAddr()), LocalAddr: st.localAddr,
-						Role: clientRole, RoleErr: roleErr,
-						RejectReason: RejectNotAuthorized, Err: authErr,
-					})
+					ms.reportRejectedConn(share, rejected)
 					break
 				}
+			}
+			if sc.closed.Load() {
+				// Closed by Server.CloseConnection before it was served.
+				break
 			}
 			ms.serveConn(run, share, ctx, connCancel,
 				newTCPTransport(tlsSock, ms.conf.Timeout, ms.conf.Logger),
@@ -453,23 +767,14 @@ func (ms *Server) handleTCPClient(run *serverRun, sock net.Conn, id ConnectionID
 	default:
 		ms.logger.Errorf("unimplemented transport type %v", ms.transportType)
 	}
-
-	ms.lock.Lock()
-	ms.dropPendingLocked(sock)
-	ms.removeTCPClientLocked(effectiveConn)
-	ms.lock.Unlock()
-
-	_ = effectiveConn.Close()
 }
 
 // finalClosed makes a Shutdown called on the connection's goroutines report
 // its end (see runShare.final), which the goroutines then no longer do.
 func (ms *Server) finalClosed(run *serverRun, share *runShare, ce *connEvents) {
-	if ce == nil {
-		share.setFinal(nil)
-		return
+	if ce != nil {
+		share.setFinal(func() { ms.emitClosed(run, ce, CloseServerStopped, nil) })
 	}
-	share.setFinal(func() { ms.emitClosed(run, ce, CloseServerStopped, nil) })
 }
 
 // serverPipelineDepth is the number of requests a client may have sent ahead of
@@ -505,7 +810,7 @@ const answeredCloseDrain = 100 * time.Millisecond
 // connection, so it must not run the application's code again after the
 // callback that called Shutdown, apart from the outcome of the request that
 // callback belongs to.
-func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Context, connCancel context.CancelFunc, t *inttrans.TCP, clientAddr, clientRole string) {
+func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Context, connCancel context.CancelCauseFunc, t *inttrans.TCP, clientAddr, clientRole string) {
 	type inbound struct {
 		req      *adu.Request
 		txnID    uint16
@@ -518,6 +823,15 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	// rejected as soon as its function code is read (see
 	// malformedRequestError).
 	t.RequestPDULength = requestPDULength
+	// readLog: the reader never runs the application's Logger. It records
+	// its entries here, at most deferred.Limit of them, dropping and counting
+	// the others, and this goroutine writes them before it dispatches the
+	// next request and when the connection ends.
+	var readLog *deferred.Recorder
+	if ms.conf.Logger != nil && !logging.IsNop(ms.conf.Logger) {
+		readLog = deferred.New(ms.readLogDropped)
+		t.ReadLogger = deferred.Logger(readLog, t.Logger)
+	}
 	queue := make(chan inbound, serverPipelineDepth)
 	quit := make(chan struct{})
 	readerDone := make(chan struct{})
@@ -526,21 +840,6 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	// the reader has ended. A Shutdown called from either callback, or from
 	// any callback of the connection in between, ends its callbacks.
 	st := connFrom(connCtx)
-	ms.reportOpened(clientAddr, clientRole)
-	if share.released.Load() {
-		_ = t.Close()
-		return
-	}
-	opened := time.Now()
-	ms.reportServerConn(ServerConnectionEvent{
-		Kind: ServerConnectionOpened, ConnectionID: st.id,
-		RemoteAddr: clientAddr, LocalAddr: st.localAddr,
-		Role: clientRole, RoleErr: st.roleErr,
-	})
-	if share.released.Load() {
-		_ = t.Close()
-		return
-	}
 	// cause is the first reason the connection ended for, set by the reader or
 	// by the loop below.
 	var cause closeCause
@@ -548,7 +847,19 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	// reader before it ends (hasBadHeader), read once it has.
 	var badHeader [adu.MBAPHeaderLength]byte
 	hasBadHeader := false
+	// lifecycleOpened and eventOpened: OnConnectionOpened and the
+	// ServerConnectionOpened event were reported (a callback that exits in
+	// one of them has been told), so the close is reported to the same
+	// interfaces. exited: serveConn did not return normally, because a
+	// callback called runtime.Goexit; the connection is then closed with
+	// CloseCallbackExited.
+	lifecycleOpened, eventOpened, exited := false, false, true
+	var opened time.Time
 	defer func() {
+		if exited {
+			cause.set(CloseCallbackExited, ErrCallbackExited)
+			_ = t.Close()
+		}
 		if share.released.Load() {
 			return
 		}
@@ -571,23 +882,50 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 				}
 			}
 		}
-		ms.reportClosed(clientAddr)
-		if share.released.Load() {
-			return
-		}
 		reason, err := cause.get()
 		ms.emitClosed(run, st.ev, reason, err)
-		ms.reportCloseReason(clientAddr, reason, err)
-		if share.released.Load() {
-			return
+		if lifecycleOpened {
+			ms.reportClosed(clientAddr)
+			if share.released.Load() {
+				return
+			}
+			ms.reportCloseReason(clientAddr, reason, err)
+			if share.released.Load() {
+				return
+			}
 		}
-		ms.reportServerConn(ServerConnectionEvent{
-			Kind: ServerConnectionClosed, ConnectionID: st.id,
-			RemoteAddr: clientAddr, LocalAddr: st.localAddr,
-			Role: clientRole, RoleErr: st.roleErr,
-			CloseReason: reason, Err: err, Age: time.Since(opened),
-		})
+		if eventOpened {
+			ms.reportServerConn(ServerConnectionEvent{
+				Kind: ServerConnectionClosed, ConnectionID: st.id,
+				RemoteAddr: clientAddr, LocalAddr: st.localAddr,
+				Role: clientRole, RoleErr: st.roleErr,
+				CloseReason: reason, Err: err, Age: time.Since(opened),
+			})
+		}
 	}()
+
+	// Opened before the reader starts, closed once the socket is closed and
+	// the reader has ended. A Shutdown called from either callback, or from
+	// any callback of the connection in between, ends its callbacks.
+	lifecycleOpened = true
+	ms.reportOpened(clientAddr, clientRole)
+	if share.released.Load() {
+		_ = t.Close()
+		exited = false
+		return
+	}
+	opened = time.Now()
+	eventOpened = true
+	ms.reportServerConn(ServerConnectionEvent{
+		Kind: ServerConnectionOpened, ConnectionID: st.id,
+		RemoteAddr: clientAddr, LocalAddr: st.localAddr,
+		Role: clientRole, RoleErr: st.roleErr,
+	})
+	if share.released.Load() {
+		_ = t.Close()
+		exited = false
+		return
+	}
 
 	// pending counts the requests read and not yet answered. It and the read
 	// deadline change together, under mu. draining: the connection is being
@@ -639,8 +977,6 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	go func() {
 		defer close(readerDone)
 		defer close(queue)
-		ms.join(run, share)
-		defer ms.leave(run)
 		for {
 			req, txnID, err := t.ReadFrame()
 			var lengthErr *inttrans.RequestLengthError
@@ -648,7 +984,7 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 				// Disconnected, idle for too long, not speaking Modbus/TCP, or
 				// closed by the server.
 				badHeader, hasBadHeader = t.LastBadHeader()
-				reason, rerr := readCloseReason(run.ctx, err)
+				reason, rerr := readCloseReason(run.ctx, st.sc, err)
 				if reason == CloseIdleTimeout {
 					// Which of the limits ran out.
 					mu.Lock()
@@ -656,7 +992,7 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 					mu.Unlock()
 				}
 				cause.set(reason, rerr)
-				connCancel()
+				connCancel(handlerCause(reason, rerr))
 				return
 			}
 			var readAt time.Time
@@ -675,6 +1011,11 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 			case queue <- inbound{req: req, txnID: txnID, received: readAt, lengthErr: lengthErr}:
 			case <-quit:
 				return
+			case <-connCtx.Done():
+				// The server stopped, or the connection was closed: the loop
+				// dispatches nothing more, and may be in a callback that ignores
+				// it. The reader ends without waiting for it.
+				return
 			}
 			if lengthErr != nil {
 				// The stream is out of step: nothing after this request is
@@ -684,13 +1025,42 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 		}
 	}()
 
+	// A callback of the loop below that calls runtime.Goexit ends it: the
+	// reader is then stopped here, before the close is reported. stopped: the
+	// loop ended normally and stops the reader itself.
+	stopped := false
+	defer func() {
+		if !stopped {
+			cause.set(CloseCallbackExited, ErrCallbackExited)
+			connCancel(handlerCause(CloseCallbackExited, ErrCallbackExited))
+			close(quit)
+			_ = t.Close()
+			<-readerDone
+			// A goroutine that is ending runs no more of the application's
+			// code: the reader's entries left are dropped and counted.
+			ms.readerLogDropped.Add(uint64(readLog.Discard()))
+		}
+	}()
+
 	// drainAfterAnswer: the loop ended on a request it answered and must close
 	// the connection after (see answeredCloseDrain).
 	drainAfterAnswer := false
 	// seq numbers the requests of the connection, in the order read.
 	var seq uint64
 	for in := range queue {
+		readLog.Flush()
 		if share.released.Load() {
+			break
+		}
+		if run.ctx.Err() != nil {
+			// Stopped: a request read before the server stopped is not
+			// dispatched after, as its answer could not be written.
+			cause.set(CloseServerStopped, run.ctx.Err())
+			break
+		}
+		if st.sc != nil && st.sc.closed.Load() {
+			// Closed by Server.CloseConnection: nothing more is dispatched.
+			cause.set(CloseByApplication, ErrConnectionClosed)
 			break
 		}
 		seq++
@@ -720,8 +1090,9 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 		if res != nil {
 			if writeErr := t.WriteFrame(in.txnID, res); writeErr != nil {
 				ms.logger.Warningf("failed to write response, closing link (client address: '%s'): %v", clientAddr, writeErr)
-				cause.set(writeCloseReason(run.ctx, writeErr))
-				connCancel()
+				reason, err := writeCloseReason(run.ctx, st.sc, writeErr)
+				cause.set(reason, err)
+				connCancel(handlerCause(reason, err))
 				break
 			}
 		}
@@ -738,8 +1109,12 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 		mu.Unlock()
 	}
 
+	// The context ends with the reason the loop ended for (a request the
+	// server closes the connection after, say), unless it ended before.
+	connCancel(handlerCause(cause.get()))
 	// Closing the socket ends the reader if it is still reading; quit ends it if
 	// it is waiting to hand over a request.
+	stopped = true
 	close(quit)
 	if drainAfterAnswer && !share.released.Load() {
 		// The answer is written: half-close, so that it is followed by a FIN,
@@ -759,6 +1134,8 @@ func (ms *Server) serveConn(run *serverRun, share *runShare, connCtx context.Con
 	}
 	_ = t.Close()
 	<-readerDone
+	readLog.Flush()
+	exited = false
 }
 
 // closeCause records the first reason a connection ended for. It is set by the
@@ -784,12 +1161,16 @@ func (c *closeCause) get() (CloseReason, error) {
 }
 
 // readCloseReason classifies err, the error that ended the reader of a
-// connection of the run whose context is runCtx.
-func readCloseReason(runCtx context.Context, err error) (CloseReason, error) {
+// connection of the run whose context is runCtx; sc is its entry in
+// Server.conns (nil in tests that serve a bare transport).
+func readCloseReason(runCtx context.Context, sc *serverConn, err error) (CloseReason, error) {
 	switch {
 	case runCtx.Err() != nil:
 		// Shutdown cancels the run before it closes the sockets.
 		return CloseServerStopped, err
+	case sc != nil && sc.closed.Load():
+		// CloseConnection sets closed before it closes the socket.
+		return CloseByApplication, ErrConnectionClosed
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return CloseClientClosed, err
 	case errors.Is(err, os.ErrDeadlineExceeded):
@@ -802,11 +1183,14 @@ func readCloseReason(runCtx context.Context, err error) (CloseReason, error) {
 }
 
 // writeCloseReason classifies err, a response write that failed on a
-// connection of the run whose context is runCtx.
-func writeCloseReason(runCtx context.Context, err error) (CloseReason, error) {
+// connection of the run whose context is runCtx; sc as for readCloseReason.
+func writeCloseReason(runCtx context.Context, sc *serverConn, err error) (CloseReason, error) {
 	if runCtx.Err() != nil {
 		// Shutdown closed the socket under the write.
 		return CloseServerStopped, err
+	}
+	if sc != nil && sc.closed.Load() {
+		return CloseByApplication, ErrConnectionClosed
 	}
 	return CloseWriteFailed, err
 }
@@ -856,8 +1240,31 @@ func (ms *Server) handleTransport(connCtx context.Context, t serverTransport, cl
 // returned ErrNoResponse, or the request carried an exception function code
 // (errExceptionFCRequest): nothing is sent and the connection is kept.
 func (ms *Server) serveRequest(ctx context.Context, req *adu.Request, txnID uint16, clientAddr, clientRole string) (res *adu.Response, closeLink bool) {
+	// report calls the ServerMetrics hook of the request's outcome; it is set
+	// only when ms.metrics is.
+	var report func(hook metricsHook, err error)
 	var reqStart time.Time
 	if ms.metrics != nil {
+		// Every return reports the outcome to OnResponse or OnError (outcome).
+		// A callback that calls runtime.Goexit ends the goroutine before: the
+		// request, not answered, is then reported as an error on the way out,
+		// unless a Shutdown called from the callback released the connection.
+		outcome := false
+		defer func() {
+			if !outcome {
+				if share := connFrom(ctx).share; share == nil || !share.released.Load() {
+					var d time.Duration
+					if !reqStart.IsZero() {
+						d = time.Since(reqStart)
+					}
+					ms.reportMetrics(metricsOnError, req, clientAddr, d, ErrCallbackExited)
+				}
+			}
+		}()
+		report = func(hook metricsHook, err error) {
+			outcome = true
+			ms.reportMetrics(hook, req, clientAddr, time.Since(reqStart), err)
+		}
 		ms.reportMetrics(metricsOnRequest, req, clientAddr, 0, nil)
 		reqStart = time.Now()
 	}
@@ -883,7 +1290,7 @@ func (ms *Server) serveRequest(ctx context.Context, req *adu.Request, txnID uint
 			// A handler that returned ErrProtocolError itself.
 			ms.logger.Warningf("protocol error, closing link (client address: '%s'): FC 0x%02x: %v", clientAddr, req.FunctionCode, err)
 			if ms.metrics != nil {
-				ms.reportMetrics(metricsOnError, req, clientAddr, time.Since(reqStart), err)
+				report(metricsOnError, err)
 			}
 			return nil, true
 		}
@@ -892,14 +1299,14 @@ func (ms *Server) serveRequest(ctx context.Context, req *adu.Request, txnID uint
 			// count (see malformedRequestError): answered, then closed.
 			ms.logger.Warningf("protocol error, closing link (client address: '%s'): FC 0x%02x: %v: answering with Illegal Data Value", clientAddr, req.FunctionCode, err)
 			if ms.metrics != nil {
-				ms.reportMetrics(metricsOnError, req, clientAddr, time.Since(reqStart), err)
+				report(metricsOnError, err)
 			}
 			ms.reportRequestViolation(req, txnID, connFrom(ctx).id, clientAddr, clientRole, err, exIllegalDataValue, true)
 			return exceptionResponse(req, txnID, exIllegalDataValue), true
 		}
 
 		if ms.metrics != nil {
-			ms.reportMetrics(metricsOnError, req, clientAddr, time.Since(reqStart), err)
+			report(metricsOnError, err)
 		}
 		switch e := err.(type) {
 		case exceptionFCRequestError:
@@ -917,7 +1324,7 @@ func (ms *Server) serveRequest(ctx context.Context, req *adu.Request, txnID uint
 		}
 		res = exceptionResponse(req, txnID, code)
 	} else if ms.metrics != nil {
-		ms.reportMetrics(metricsOnResponse, req, clientAddr, time.Since(reqStart), nil)
+		report(metricsOnResponse, nil)
 	}
 	return res, false
 }
@@ -1104,27 +1511,74 @@ func (ms *Server) dispatchRequest(ctx context.Context, req *adu.Request, txnID u
 // startTLS performs a TLS handshake with client authentication. roleErr is
 // the error of a Modbus Role extension that could not be used (clientRole is
 // then empty). tlsSock is nil when the handshake could not be started.
-func (ms *Server) startTLS(tcpSock net.Conn) (
+//
+// The handshake's context, which its callbacks receive
+// (tls.ClientHelloInfo.Context), is ctx, the connection's, bounded by
+// TLSHandshakeTimeout: it ends when the server stops, when the connection is
+// closed to make room for a newer one, or by CloseConnection, and at the
+// timeout.
+// tlsHandshakeGrace is how long past ServerConfig.TLSHandshakeTimeout a
+// handshake still runs before it is counted in TLSHandshakesPastDeadline: the
+// time it takes to return once its socket is closed at the deadline.
+const tlsHandshakeGrace = 100 * time.Millisecond
+
+func (ms *Server) startTLS(ctx context.Context, tcpSock net.Conn) (
 	tlsSock *tls.Conn, clientRole string, roleErr error, err error) {
 
-	err = tcpSock.SetDeadline(time.Now().Add(ms.conf.TLSHandshakeTimeout))
+	if ctx.Err() != nil {
+		// Closed before the handshake began: no callback runs for it.
+		err = context.Cause(ctx)
+		return
+	}
+	deadline := time.Now().Add(ms.conf.TLSHandshakeTimeout)
+	err = tcpSock.SetDeadline(deadline)
 	if err != nil {
 		return
 	}
+	hsCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 
-	tlsSock = tls.Server(tcpSock, &tls.Config{
-		Certificates: []tls.Certificate{*ms.conf.TLSServerCert},
-		ClientCAs:    ms.conf.TLSClientCAs,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		MinVersion:   tls.VersionTLS12,
+	tlsSock = tls.Server(tcpSock, ms.tlsConfig)
+
+	// At the deadline the socket is closed, so only the application's code
+	// (a verification callback, the signer) keeps the handshake running past
+	// it: such a handshake is counted while it runs (see
+	// TLSHandshakesPastDeadline).
+	var (
+		pastMu         sync.Mutex
+		returned, past bool
+	)
+	timer := time.AfterFunc(ms.conf.TLSHandshakeTimeout+tlsHandshakeGrace, func() {
+		pastMu.Lock()
+		if !returned {
+			past = true
+			ms.tlsPastDeadline.Add(1)
+			ms.tlsPastDeadlineTotal.Add(1)
+		}
+		pastMu.Unlock()
 	})
+	// Deferred, so that it also runs when a callback ends the goroutine.
+	defer func() {
+		timer.Stop()
+		pastMu.Lock()
+		returned = true
+		if past {
+			ms.tlsPastDeadline.Add(-1)
+		}
+		pastMu.Unlock()
+	}()
 
 	// The handshake signs with the private key of TLSServerCert, which may be
-	// the application's own crypto.Signer.
+	// the application's own crypto.Signer, and runs the callbacks
+	// ServerConfig.ConfigureTLS installed.
 	err = ms.call("TLS handshake", func() string {
 		return fmt.Sprintf("TLS handshake with %s did not return normally", tcpSock.RemoteAddr())
-	}, tlsSock.Handshake)
+	}, func() error { return tlsSock.HandshakeContext(hsCtx) })
 	if err != nil {
+		if hsCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			// The timeout: reported as the socket deadline reports it.
+			err = fmt.Errorf("TLS handshake not completed within %v: %w", ms.conf.TLSHandshakeTimeout, os.ErrDeadlineExceeded)
+		}
 		return
 	}
 
@@ -1219,6 +1673,8 @@ func (ms *Server) handleExceptionStatus(ctx context.Context, req *adu.Request, t
 	status, err := h.HandleExceptionStatus(ctx, &ExceptionStatusRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FunctionCode(req.FunctionCode),
 	})
@@ -1246,6 +1702,8 @@ func (ms *Server) handleCommEventCounter(ctx context.Context, req *adu.Request, 
 	cr, err := h.HandleCommEventCounter(ctx, &CommEventCounterRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FunctionCode(req.FunctionCode),
 	})
@@ -1279,6 +1737,8 @@ func (ms *Server) handleCommEventLog(ctx context.Context, req *adu.Request, txnI
 	cl, err := h.HandleCommEventLog(ctx, &CommEventLogRequest{
 		ClientAddr:   clientAddr,
 		ClientRole:   clientRole,
+		ConnectionID: connFrom(ctx).id,
+		RequestSeq:   req.Seq,
 		UnitID:       req.UnitID,
 		FunctionCode: FunctionCode(req.FunctionCode),
 	})
@@ -1304,4 +1764,12 @@ func (ms *Server) handleCommEventLog(ctx context.Context, req *adu.Request, txnI
 	payload = append(payload, uint16ToBytes(BigEndian, cl.MessageCount)...)
 	payload = append(payload, cl.Events...)
 	return newSuccessResponse(req, txnID, payload), nil
+}
+
+// readLogDropped counts the log entries of a connection's reader dropped
+// because the connection's goroutine had not written the ones before (see
+// serveConn), and logs their number on that goroutine.
+func (ms *Server) readLogDropped(n int) {
+	ms.readerLogDropped.Add(uint64(n))
+	ms.logger.Warningf("%d log entries of the connection's reader were dropped: the connection's goroutine was still in a callback", n)
 }

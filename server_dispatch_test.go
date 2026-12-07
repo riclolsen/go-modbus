@@ -374,6 +374,7 @@ func TestServerDispatch_FC23Success(t *testing.T) {
 		ReadQty:      2,
 		WriteAddr:    0x0020,
 		WriteValues:  []uint16{7, 8, 9},
+		RequestSeq:   1, // the first request handleTransport read
 	}
 	if !reflect.DeepEqual(got, wantReq) {
 		t.Fatalf("handler saw %+v, want %+v", got, wantReq)
@@ -567,7 +568,7 @@ func TestServerAccept_SurvivesTransientErrors(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 	ln := &flakyListener{errs: []error{errors.New("too many open files"), errors.New("connection aborted")}}
-	run := &serverRun{ctx: context.Background(), listener: ln, wg: &sync.WaitGroup{}}
+	run := &serverRun{ctx: context.Background(), listener: ln, wg: &runGroup{}}
 	run.wg.Add(1)
 
 	done := make(chan struct{})
@@ -591,13 +592,12 @@ func TestServerHandleTCPClient_UnknownTransportClosesConnection(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 	ms.transportType = transportType(0xEE)
-	run := &serverRun{ctx: context.Background(), wg: &sync.WaitGroup{}}
+	run := &serverRun{ctx: context.Background(), wg: &runGroup{}}
 
 	c1, c2 := net.Pipe()
 	defer func() { _ = c2.Close() }()
 	ms.tcpClients = []net.Conn{c1}
-	run.wg.Add(1)
-	ms.handleTCPClient(run, c1, 1, nil)
+	ms.handleTCPClient(run, run.wg.newShare(), c1, 1, &serverConn{conn: c1})
 
 	if len(ms.tcpClients) != 0 {
 		t.Fatalf("client still tracked: %d", len(ms.tcpClients))
@@ -616,7 +616,7 @@ func TestServerStartTLS_DeadlineErrorOnClosedSocket(t *testing.T) {
 	c1, c2 := net.Pipe()
 	_ = c1.Close()
 	_ = c2.Close()
-	tlsSock, role, _, err := ms.startTLS(c1)
+	tlsSock, role, _, err := ms.startTLS(context.Background(), c1)
 	if !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("want io.ErrClosedPipe, got %v", err)
 	}

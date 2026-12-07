@@ -232,13 +232,13 @@ func TestServerEvents_ProtocolViolations(t *testing.T) {
 	}
 }
 
-// ctxHandler lets a test see the context a handler receives.
-type ctxHandler struct {
+// securityEventsHandler lets a test see the context a handler receives.
+type securityEventsHandler struct {
 	fnHandler
 	onRead func(ctx context.Context, req *HoldingRegistersRequest)
 }
 
-func (h *ctxHandler) HandleHoldingRegisters(ctx context.Context, req *HoldingRegistersRequest) ([]uint16, error) {
+func (h *securityEventsHandler) HandleHoldingRegisters(ctx context.Context, req *HoldingRegistersRequest) ([]uint16, error) {
 	h.onRead(ctx, req)
 	return []uint16{1}, nil
 }
@@ -253,7 +253,7 @@ func TestServerEvents_HandlerContext(t *testing.T) {
 		reported bool
 	}
 	got := make(chan seen, 1)
-	h := &ctxHandler{onRead: func(ctx context.Context, req *HoldingRegistersRequest) {
+	h := &securityEventsHandler{onRead: func(ctx context.Context, req *HoldingRegistersRequest) {
 		var s seen
 		s.peer, s.hasPeer = secevent.PeerFromContext(ctx)
 		s.reported = secevent.Report(ctx, secevent.Event{
@@ -280,7 +280,7 @@ func TestServerEvents_HandlerContext(t *testing.T) {
 // nothing.
 func TestServerEvents_NoPolicyNoReporter(t *testing.T) {
 	got := make(chan bool, 1)
-	h := &ctxHandler{onRead: func(ctx context.Context, _ *HoldingRegistersRequest) {
+	h := &securityEventsHandler{onRead: func(ctx context.Context, _ *HoldingRegistersRequest) {
 		_, ok := secevent.PeerFromContext(ctx)
 		got <- ok || secevent.Report(ctx, secevent.Event{Kind: "app.x"})
 	}}
@@ -476,9 +476,9 @@ func TestServerEvents_AcceptError(t *testing.T) {
 		t.Fatal(err)
 	}
 	ln := &scriptedListener{script: []error{errors.New("too many open files")}}
-	run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
-	run.ctx, run.cancel = context.WithCancel(context.Background())
-	defer run.cancel()
+	run := &serverRun{listener: ln, wg: &runGroup{}}
+	run.ctx, run.cancel = context.WithCancelCause(context.Background())
+	defer run.cancel(ErrServerStopped)
 	if err := ms.startEvents(run); err != nil {
 		t.Fatal(err)
 	}
@@ -492,7 +492,7 @@ func TestServerEvents_AcceptError(t *testing.T) {
 	ln.mu.Lock()
 	ln.closed = true
 	ln.mu.Unlock()
-	run.cancel()
+	run.cancel(ErrServerStopped)
 	run.wg.Wait()
 }
 
@@ -633,6 +633,7 @@ func TestServerEvents_TLSEvictionAndHandshakeFailure(t *testing.T) {
 	dev.setHolding(1, 0x0101)
 	p := e2eStart(t, "tcp+tls", dev, e2eOpts{noOpen: true, server: chain(eventsOn(c), func(conf *ServerConfig) {
 		conf.MaxClients = 1
+		conf.MaxPendingPerHost = UnlimitedPendingPerHost
 	})})
 	pending := dialRaw(t, p.server)
 	acc := c.wait(t, secevent.KindConnAccepted)
@@ -689,9 +690,9 @@ func TestServerEvents_ConnectionDuringStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	ln := &scriptedListener{script: []error{nil}}
-	run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
-	run.ctx, run.cancel = context.WithCancel(context.Background())
-	defer run.cancel()
+	run := &serverRun{listener: ln, wg: &runGroup{}}
+	run.ctx, run.cancel = context.WithCancelCause(context.Background())
+	defer run.cancel(ErrServerStopped)
 	if err := ms.startEvents(run); err != nil {
 		t.Fatal(err)
 	}
@@ -708,20 +709,32 @@ func TestServerEvents_ConnectionDuringStop(t *testing.T) {
 	}
 }
 
-// A sink that does not return does not hold Stop for ever: Stop gives up on
-// the queued events after eventsFlushTimeout and logs it.
+// A slow sink does not hold Stop past the flush budget. The dispatcher
+// continues draining after the sink returns.
 func TestServerEvents_StuckSinkDoesNotHoldStop(t *testing.T) {
 	old := eventsFlushTimeout
 	eventsFlushTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { eventsFlushTimeout = old })
 	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	sink := secevent.SinkFunc(func(secevent.Event) { <-release })
-	log := &e2eLogger{}
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	entered := make(chan struct{})
+	c := &evCollector{}
+	sink := secevent.SinkFunc(func(e secevent.Event) {
+		if e.Kind == secevent.KindConnAccepted {
+			close(entered)
+			<-release
+		}
+		c.OnEvent(e)
+	})
 	ms, conn := startCallbackServer(t, holdingOne(), func(conf *ServerConfig) {
-		conf.Logger = log
 		conf.Security = &SecurityPolicy{Policy: secevent.Policy{Sink: sink, AggregateWindow: -1}}
 	})
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sink did not receive the accepted event")
+	}
 	_ = conn.Close()
 	stopped := make(chan error, 1)
 	go func() { stopped <- ms.Stop() }()
@@ -730,12 +743,11 @@ func TestServerEvents_StuckSinkDoesNotHoldStop(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Stop did not return with a sink that does not return")
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not return within the flush budget")
 	}
-	if !log.has("did not take the queued events") {
-		t.Error("the flush timeout was not logged")
-	}
+	unblock()
+	c.wait(t, secevent.KindConnClosed)
 }
 
 // Only a response write that ran out of time is a write stall; a reset or a

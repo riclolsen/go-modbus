@@ -48,6 +48,20 @@ func (ms *Server) startEvents(run *serverRun) error {
 	return nil
 }
 
+// finishEvents closes an owned dispatcher within the shutdown budget. A
+// dispatcher callback cannot wait for delivery to finish.
+func (ms *Server) finishEvents(ctx context.Context, run *serverRun, deadline time.Time) {
+	if !run.ownsEvents {
+		return
+	}
+	if flushDeadline := time.Now().Add(eventsFlushTimeout); flushDeadline.Before(deadline) {
+		deadline = flushDeadline
+	}
+	flushCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	_ = run.events.Close(flushCtx)
+}
+
 // emit hands e to the dispatcher of the run, if it has one.
 func (r *serverRun) emit(e secevent.Event) {
 	if r.events != nil {
@@ -138,7 +152,10 @@ func (ms *Server) emitRefused(run *serverRun, id uint64, sock net.Conn, reason R
 		e.Detail = fmt.Sprintf("all %d client slots are taken", ms.conf.MaxClients)
 	case RejectPerHostLimit:
 		e.Kind = secevent.KindConnRejectedLimit
-		e.Detail = fmt.Sprintf("the host has %d connections, the limit per host", ms.conf.MaxClientsPerHost)
+		e.Detail = "the source reached its connection or admission limit"
+	case RejectAdmissionEvicted:
+		e.Kind = secevent.KindConnRejectedLimit
+		e.Detail = "closed to make room for a connection from a source below its admission share"
 	case RejectTLSHandshakeEvicted:
 		e.Kind = secevent.KindTLSHandshakeEvicted
 		e.Detail = "closed to make room for a newer connection before its TLS handshake completed"

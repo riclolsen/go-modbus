@@ -14,6 +14,7 @@ import (
 
 	"github.com/otfabric/go-modbus/internal/adu"
 	"github.com/otfabric/go-modbus/internal/connid"
+	"github.com/otfabric/go-modbus/internal/lane"
 	"github.com/otfabric/go-modbus/internal/protocol"
 )
 
@@ -29,10 +30,20 @@ func (r *connRecorder) observe(ev ConnEvent) {
 	r.events = append(r.events, ev)
 }
 
+// snapshot returns the events delivered so far, once the lanes that deliver
+// them are idle: the events are delivered on a goroutine of the reporter's.
 func (r *connRecorder) snapshot() []ConnEvent {
+	waitLanes()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]ConnEvent(nil), r.events...)
+}
+
+// waitLanes waits, for up to 10s, until no lane delivers anything.
+func waitLanes() {
+	for deadline := time.Now().Add(10 * time.Second); !lane.Idle() && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // checkLifecycles checks the invariants of a finished event stream: every
@@ -356,8 +367,13 @@ func TestConnEvents_PoolExhaustion(t *testing.T) {
 		results <- res
 	})
 	time.Sleep(20 * time.Millisecond)
-	if d, _, _ := countKinds(rec.snapshot()); d != 2 {
-		t.Fatalf("%d dials while exhausted, want 2", d)
+	// The dials are reported once their requests have let their slots go
+	// (since v1.29.0): count the dials made.
+	mu.Lock()
+	dialled := len(made)
+	mu.Unlock()
+	if dialled != 2 {
+		t.Fatalf("%d dials while exhausted, want 2", dialled)
 	}
 	close(made[0].release)
 	res := <-results
@@ -424,6 +440,12 @@ func TestConnEvents_CancelledDial(t *testing.T) {
 			t.Fatal("cancelled dial succeeded")
 		}
 		_ = e.Close()
+		// A re-dial of the single connection reports on its own goroutine
+		// when the request has returned meanwhile (since v1.29.0).
+		waitFor(t, func() bool {
+			evs := rec.snapshot()
+			return len(evs) > 0 && evs[len(evs)-1].Kind == ConnDialed
+		})
 		evs := rec.snapshot()
 		checkLifecycles(t, evs, true)
 		last := evs[len(evs)-1]
@@ -470,6 +492,9 @@ func TestConnEvents_ConcurrentFailuresAndCloseRace(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 		_ = e.Close()
 		wg.Wait()
+		// A dial whose request stopped waiting when Close began goes on;
+		// what it brings is closed, and reported, when it returns.
+		waitFor(t, func() bool { return e.gate.Abandoned() == 0 && !e.observe().busy() })
 		evs := rec.snapshot()
 		if ok := checkLifecycles(t, evs, true); ok == 0 {
 			t.Fatalf("pooled=%v: no dials", pooled)
@@ -515,6 +540,13 @@ func TestConnEvents_DialAfterClose(t *testing.T) {
 		if err := <-done; !errors.Is(err, protocol.ErrClientNotOpen) {
 			t.Errorf("pooled=%v: request = %v, want ErrClientNotOpen", pooled, err)
 		}
+		// The re-dial of the single connection runs on a goroutine of its
+		// own, which the request stopped waiting for at Close (since
+		// v1.29.0): it closes and reports the late connection when it returns.
+		waitFor(t, func() bool {
+			evs := rec.snapshot()
+			return len(evs) > 0 && evs[len(evs)-1].Kind == ConnClosed
+		})
 		evs := rec.snapshot()
 		checkLifecycles(t, evs, true)
 		last := evs[len(evs)-1]
@@ -535,6 +567,9 @@ func TestConnEvents_DialAfterClose(t *testing.T) {
 	if err := <-errc; !errors.Is(err, protocol.ErrClientNotOpen) {
 		t.Fatalf("Open = %v, want ErrClientNotOpen", err)
 	}
+	// Open does not wait for its dial once Close has begun (since v1.31.0):
+	// the dial's goroutine closes and reports the late connection.
+	waitFor(t, func() bool { return len(rec.snapshot()) == 2 })
 	evs := rec.snapshot()
 	checkLifecycles(t, evs, true)
 	if len(evs) != 2 || evs[1].Kind != ConnClosed {
@@ -549,7 +584,7 @@ func TestConnEvents_PoolExecuteDiscard(t *testing.T) {
 	boom := errors.New("boom")
 	p, err := newPool(context.Background(), 1, 1, func(context.Context) (aduTransport, error) {
 		return &fakeTransport{execErr: boom}, nil
-	}, rec.observe)
+	}, newObserver(rec.observe, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -569,7 +604,7 @@ func TestConnEvents_PoolExecuteDiscard(t *testing.T) {
 // ErrClientNotOpen, and the connection has no end.
 func TestConnEvents_NilTransport(t *testing.T) {
 	rec := &connRecorder{}
-	p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) { return nil, nil }, rec.observe)
+	p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) { return nil, nil }, newObserver(rec.observe, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -588,7 +623,7 @@ func TestConnEvents_NilTransport(t *testing.T) {
 func TestConnEvents_PoolCloseAllTwice(t *testing.T) {
 	rec := &connRecorder{}
 	ft := &funcTransport{fn: func(context.Context, *adu.Request) (*adu.Response, error) { return &adu.Response{}, nil }}
-	p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) { return ft, nil }, rec.observe)
+	p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) { return ft, nil }, newObserver(rec.observe, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -724,7 +759,7 @@ func TestConnEvents_PoolClosedWhileWaiting(t *testing.T) {
 		rec := &connRecorder{}
 		p, err := newPool(context.Background(), 0, 1, func(context.Context) (aduTransport, error) {
 			return &funcTransport{fn: func(context.Context, *adu.Request) (*adu.Response, error) { return &adu.Response{}, nil }}, nil
-		}, rec.observe)
+		}, newObserver(rec.observe, nil, nil))
 		if err != nil {
 			t.Fatal(err)
 		}

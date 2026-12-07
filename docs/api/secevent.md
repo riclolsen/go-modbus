@@ -264,7 +264,7 @@ NewDispatcher starts a dispatcher that delivers to cfg.Sink. Close it when it is
 func (d *Dispatcher) Close(ctx context.Context) error
 ```
 
-Close stops the dispatcher accepting events and waits until the ones queued have been delivered, or ctx ends. Called from the sink itself it does not wait (it would wait for itself): the queued events are delivered after the sink returns.
+Close stops the dispatcher accepting events and waits until the ones queued have been delivered, or ctx ends. Called from a dispatcher callback, it starts draining and returns without waiting.
 
 #### func (Dispatcher) CloseNoWait
 
@@ -288,7 +288,7 @@ Emit hands e to the dispatcher. It never blocks: when the queue is full the even
 func (d *Dispatcher) OnGoroutine() bool
 ```
 
-OnGoroutine reports whether the caller runs on the dispatcher's goroutine, that is, inside the sink.
+OnGoroutine reports whether the caller is on a dispatcher's delivery goroutine. The stack identifies the delivery loop, so a callback of any dispatcher is recognized.
 
 #### func (Dispatcher) Stats
 

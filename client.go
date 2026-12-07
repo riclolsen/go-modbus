@@ -11,11 +11,16 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-modbus/internal/adu"
+	"github.com/otfabric/go-modbus/internal/appframe"
+	"github.com/otfabric/go-modbus/internal/deferred"
+	"github.com/otfabric/go-modbus/internal/lane"
 	"github.com/otfabric/go-modbus/internal/protocol"
 	"github.com/otfabric/go-modbus/internal/session"
 	inttrans "github.com/otfabric/go-modbus/internal/transport"
@@ -40,6 +45,12 @@ const (
 	HighWordFirst WordOrder = 1
 	LowWordFirst  WordOrder = 2
 )
+
+// MaxTimeout is the largest Config.Timeout a client takes: a larger one is a
+// configuration error. Config.Timeout bounds every request, and Close
+// within twice it. Since v1.32.0. Since v1.33.0 it is also the largest
+// Config.DialTimeout and ServerConfig.TLSHandshakeTimeout.
+const MaxTimeout = 10 * time.Minute
 
 // Modbus client configuration object.
 type Config struct {
@@ -88,10 +99,14 @@ type Config struct {
 	// closed and the next request dials a new one: the late response must not
 	// be taken for the answer to a later request. On rtu and ascii the next
 	// request first discards what the line delivers until it is quiet.
+	// A value above MaxTimeout (10 min) is a configuration error (since
+	// v1.32.0).
 	Timeout time.Duration
 	// DialTimeout sets the maximum time for establishing a connection (TCP dial,
 	// TLS handshake, UDP dial). Zero uses a sensible default (5s for TCP/UDP,
-	// 15s for TLS). Does not apply to serial (rtu, ascii) transports.
+	// 15s for TLS). Does not apply to serial (rtu, ascii) transports. A
+	// value above MaxTimeout (10 min) is a configuration error (since
+	// v1.33.0).
 	DialTimeout time.Duration
 	// Dialer opens the network connections of the client (see Dialer), for
 	// example to apply an address allowlist, to dial through a proxy or to use
@@ -106,6 +121,32 @@ type Config struct {
 	// the server (tcp+tls only). Leaf (i.e. server) certificates can also
 	// be used in case of self-signed certs, or if cert pinning is required.
 	TLSRootCAs *x509.CertPool
+	// ConfigureTLS, when set, is asked once by New to add to the TLS
+	// configuration a tcp+tls client uses for every connection
+	// (TLSClientCert, TLSRootCAs, TLS 1.2 or later, and ServerName the host
+	// of URL). It may add to it (cipher suites, curves, GetClientCertificate
+	// for a certificate that is rotated, VerifyPeerCertificate or
+	// VerifyConnection for checks of its own, another ServerName for an
+	// endpoint given by its address) but not remove what MBAPS requires: New
+	// returns a configuration error when the result sets InsecureSkipVerify,
+	// has a nil RootCAs (which would trust the system's roots), an empty
+	// ServerName, no certificate, or allows a version below TLS 1.2. An error
+	// it returns is wrapped in the configuration error. The client keeps the
+	// configuration: it must not be changed after New returns. Setting it on
+	// another scheme is a configuration error. Since v1.24.0.
+	//
+	// What crypto/tls calls while a request reads or writes its connection
+	// does not run the application's code under that request (since
+	// v1.31.0): New also returns a configuration error when the result sets
+	// Renegotiation to anything but tls.RenegotiateNever (a renegotiation
+	// runs the handshake's callbacks inside Read), sets Rand (read for every
+	// record written with a CBC cipher suite), or sets Time together with a
+	// ClientSessionCache (called for a session ticket that arrives inside
+	// Read). A ClientSessionCache is kept, but its Put runs on a goroutine of
+	// the library's, in order: a ticket that arrives while 16 wait for Put is
+	// dropped and counted in ClientInfo.EventsDropped. Its Get runs during
+	// the handshake, as before.
+	ConfigureTLS TLSConfigurer
 	// Logger provides a custom sink for log messages.
 	// If nil (default), logging is disabled (no-op logger).
 	// Use NewStdLogger, NewSlogLogger, or NopLogger to build a value.
@@ -123,6 +164,25 @@ type Config struct {
 	// Retries apply to reads and writes alike; after bytes may have been sent,
 	// a retry can deliver a write at least once (see API.md § 7).
 	RetryPolicy RetryPolicy
+	// RetryDecisionTimeout bounds each call of the ShouldRetry of a
+	// RetryPolicy of the application (the policies of this package are
+	// called directly): the call runs on a goroutine of the library's, and
+	// the request waits for it at most this long. A call that has not
+	// returned by then, that ends its goroutine, or that is not made
+	// because MaxConns+1 calls of it (2 for a single connection) still run,
+	// those the client stopped waiting for included, fails closed: the
+	// request is not retried and returns the error of its attempt joined
+	// with the reason (ErrDecisionTimedOut, or ErrCallbackExited). At most
+	// MaxConns+1 calls run at once, however many requests fail at the same
+	// time. The decision of a call that returns later is discarded.
+	// ClientInfo.RetryDecisions counts them. Zero means
+	// DefaultDecisionTimeout (5 s); a negative value, or one above
+	// MaxDecisionTimeout (1 min), is a configuration error. Since v1.32.0;
+	// up to v1.31.0 a ShouldRetry that did not return held its request
+	// without a bound. Since v1.33.0 the limit counts every call that runs;
+	// in v1.32.0 it counted only the calls the client had stopped waiting
+	// for, so requests that failed at the same time could each start one.
+	RetryDecisionTimeout time.Duration
 
 	// Metrics receives callbacks for every request outcome.
 	// A nil Metrics (the default) disables metric collection.
@@ -186,9 +246,51 @@ type Config struct {
 // normally is stopped there and logged at error level with its stack, through
 // Config.Logger, and fails as if it had returned an error that describes it:
 // the dial fails, or the request using the connection does and the connection
-// is not used again. The errors a Dialer or its connections return are not
-// guarded: errors.Is and errors.As call their methods on the goroutine that
-// called the client.
+// is not used again. The methods of the errors a Dialer's connection returns
+// (Error, Timeout, Is, As, Unwrap) are the application's code too: since
+// v1.31.0 the client calls them once, on the connection's goroutine that ran
+// the method, within the connection's bound, and answers from what it found
+// until the request has let the connection go; from then on errors.Is and
+// errors.As on the request's error reach the application's error, on the
+// caller's goroutine.
+//
+// Where it runs: for Open, on a goroutine of its own, which Open waits for
+// at most Config.DialTimeout (since v1.31.0); for a connection of a pool, on
+// a goroutine of its own, which the request that needs it waits for within
+// its context and Config.DialTimeout, giving its pool slot back when it stops
+// waiting (since v1.31.0); for a re-dial of the single connection, on a
+// goroutine of its own, without the connection's turn. The request that needs
+// the re-dial waits for it within its context and Config.DialTimeout; one
+// that stopped waiting leaves it running as the client's one re-dial, which
+// later requests wait for, within their own bounds, rather than start another.
+// A dial left running is counted in ClientInfo.AbandonedDials until it
+// returns, and in AbandonedDialsTotal. Close cancels ctx and does not wait
+// for it; a connection it returns after Close is closed. A request made on
+// the same client with ctx (or a context derived from it) fails at once with
+// ErrReentrantRequest. One made from the Dialer or the connection's methods
+// with another context is not recognised (since v1.32.0: the library does
+// not identify goroutines): it waits within its own context, and the request
+// it runs in ends at its own bounds (Config.Timeout plus 100 ms for the
+// connection's methods, Config.DialTimeout for a dial). Up to v1.28.0 a
+// re-dial ran on the request's goroutine while it held the turn, and such a
+// request waited for its context to end; from v1.29.0 to v1.31.0 one made on
+// the goroutine of a re-dial or of a connection's method failed at once.
+//
+// The connection's I/O (since v1.30.0): Read and Write run on a goroutine of
+// the connection's own, one per direction, while the request using the
+// connection holds it and waits for them. The request passes its deadline
+// (Config.Timeout, or its context's) to SetDeadline, and waits at most until
+// that deadline plus 100 ms: a connection that does not honour its deadlines
+// is abandoned then. The request fails with ErrRequestTimedOut, the
+// connection's Close runs on a goroutine of its own, and the next request
+// dials a new connection. The client counts the abandoned connections whose
+// Read, Write or Close has not returned in ClientInfo.AbandonedConns; while
+// MaxConns+1 of them (2 for a single connection) remain, a request that needs
+// a new connection fails at once with ErrRequestTimedOut instead of dialling.
+// A Close while a Read or Write runs makes its caller stop waiting at once. A
+// Read or Write that calls runtime.Goexit fails the request with
+// ErrCallbackExited. Up to v1.29.0 they ran on the request's goroutine, which
+// waited for them however long they took.
 type Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // TransportConfig groups transport-related settings. Use with NewConfig
@@ -203,6 +305,8 @@ type TransportConfig struct {
 	Dialer        Dialer
 	TLSClientCert *tls.Certificate
 	TLSRootCAs    *x509.CertPool
+	// ConfigureTLS: see Config.ConfigureTLS (tcp+tls only). Since v1.24.0.
+	ConfigureTLS TLSConfigurer
 	// SerialVerifySettings and SerialUncheckedAddress: see the Config
 	// fields of the same name (rtu and ascii only, false by default).
 	SerialVerifySettings   bool
@@ -242,6 +346,7 @@ func NewConfig(tc TransportConfig, ec ExecutionConfig, oc ObservabilityConfig) C
 		Dialer:               tc.Dialer,
 		TLSClientCert:        tc.TLSClientCert,
 		TLSRootCAs:           tc.TLSRootCAs,
+		ConfigureTLS:         tc.ConfigureTLS,
 		Timeout:              ec.Timeout,
 		RetryPolicy:          ec.RetryPolicy,
 		MinConns:             ec.MinConns,
@@ -259,10 +364,49 @@ func NewConfig(tc TransportConfig, ec ExecutionConfig, oc ObservabilityConfig) C
 // clientState holds the mutable fields of Client, guarded by lock.
 type clientState struct {
 	engine *session.Engine
-	// closing is closed once the Close in progress has closed its engine; nil
-	// while no Close is closing one.
-	closing                   chan struct{}
+	// closing is the Close in progress, nil while no Close is closing an
+	// engine.
+	closing                   *clientClosing
 	lastResponseTransactionID uint16
+}
+
+// clientClosing is the close of an engine's connections, which runs on a
+// goroutine of its own: closing a connection of Config.Dialer runs the
+// application's code. done is closed when it has ended. drained is closed
+// when the Close that started it has drained the requests in flight, after
+// it has set deadline, the end of the close's bound: no Close waits for it
+// past that.
+type clientClosing struct {
+	done     chan struct{}
+	drained  chan struct{}
+	deadline time.Time
+}
+
+// The states of a Close that waits for its clientClosing.
+const (
+	closeWaiting int32 = iota
+	closeEnded
+	closeAbandoned
+)
+
+// wait waits for c to end, at most until its deadline, and reports whether
+// it ended.
+func (c *clientClosing) wait() bool {
+	// done is closed after drained: a close that has ended has drained.
+	<-c.drained
+	select {
+	case <-c.done:
+		return true
+	default:
+	}
+	timer := time.NewTimer(time.Until(c.deadline))
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // Modbus client object.
@@ -288,6 +432,51 @@ type Client struct {
 	// after New.
 	tlsMetrics     TLSHandshakeMetrics
 	anomalyMetrics ResponseAnomalyMetrics
+	// tlsConf is the TLS configuration of a tcp+tls client, built by New (see
+	// Config.ConfigureTLS) and never modified.
+	tlsConf *tls.Config
+	// abandonedCloses counts the Close calls that returned while the
+	// connections they closed were still closing (see Close).
+	abandonedCloses atomic.Uint64
+	// abandonedRequests counts the attempts in flight that a Close's drain
+	// did not see finish within Config.Timeout (see Close).
+	abandonedRequests atomic.Uint64
+	// abandonedConns counts the Config.Dialer connections abandoned with a
+	// Read, Write or Close still running (see appConn).
+	abandonedConns atomic.Int64
+	// abandonedConnsTotal counts the connections added to abandonedConns,
+	// since New.
+	abandonedConnsTotal atomic.Uint64
+	// liveConns counts the Config.Dialer connections dialled and not yet
+	// abandoned or closed (see reserveDialerConn).
+	liveConns atomic.Int64
+	// gate is shared by the session engines of every Open (see
+	// session.Gate): the one re-dial of the single connection, and the
+	// goroutines that run the client's transport code for a request.
+	gate *session.Gate
+	// eventsDropped counts the observations requests dropped (see
+	// deferred.Limit and ClientInfo.EventsDropped).
+	eventsDropped atomic.Uint64
+	// transportFailures holds the failures of the methods of Config.Dialer
+	// connections until they can be logged (see callTransport).
+	transportFailures failureLog
+	// failureLane logs transportFailures (see logTransportFailures).
+	failureLane *lane.Lane
+	// connReporter delivers to ClientConnectionMetrics, on a lane of the
+	// client's, across Open and Close (see session.Reporter); nil without
+	// one. sessionLane runs ClientSessionCache.Put (see laneSessionCache);
+	// nil without one.
+	connReporter *session.Reporter
+	sessionLane  *lane.Lane
+	// abandonedDeliveries counts the client's lanes (connReporter's,
+	// failureLane, sessionLane) that a Close left running in the
+	// application's code, until they end; abandonedDeliveriesTotal counts
+	// them since New (see settleLanes).
+	abandonedDeliveries      atomic.Int64
+	abandonedDeliveriesTotal atomic.Uint64
+	// retryHook bounds the calls of an application's Config.RetryPolicy
+	// (see guardedRetry).
+	retryHook decisionHook
 }
 
 // New creates, configures and returns a modbus client object.
@@ -298,6 +487,9 @@ func New(conf Config) (mc *Client, err error) {
 	mc = &Client{
 		conf: conf,
 		tap:  conf.PDUTap,
+		gate: session.NewGate(),
+
+		failureLane: lane.New(1, nil, nil),
 	}
 
 	splitURL = strings.SplitN(mc.conf.URL, "://", 2)
@@ -312,6 +504,9 @@ func New(conf Config) (mc *Client, err error) {
 		mc.metrics = guardedMetrics{m: conf.Metrics, mc: mc}
 		mc.tlsMetrics, _ = conf.Metrics.(TLSHandshakeMetrics)
 		mc.anomalyMetrics, _ = conf.Metrics.(ResponseAnomalyMetrics)
+	}
+	if fn := mc.connectionObserver(); fn != nil {
+		mc.connReporter = session.NewReporter(fn, lane.New(deferred.Limit, &mc.eventsDropped, mc.connectionEventsDropped))
 	}
 
 	switch clientType {
@@ -430,6 +625,11 @@ func New(conf Config) (mc *Client, err error) {
 			return
 		}
 
+		if mc.tlsConf, err = newClientTLSConfig(&mc.conf, mc.endpoint); err != nil {
+			return nil, err
+		}
+		mc.wrapSessionCache(mc.tlsConf)
+
 		mc.transportType = modbusTCPOverTLS
 
 	case "udp":
@@ -450,6 +650,17 @@ func New(conf Config) (mc *Client, err error) {
 		return
 	}
 
+	if mc.conf.Timeout > MaxTimeout {
+		return nil, newConfigurationError("Timeout", fmt.Sprintf("must not exceed MaxTimeout (%v)", MaxTimeout))
+	}
+	if mc.conf.DialTimeout > MaxTimeout {
+		return nil, newConfigurationError("DialTimeout", fmt.Sprintf("must not exceed MaxTimeout (%v)", MaxTimeout))
+	}
+
+	if mc.conf.ConfigureTLS != nil && mc.transportType != modbusTCPOverTLS {
+		return nil, newConfigurationError("ConfigureTLS", "requires the tcp+tls scheme")
+	}
+
 	if mc.conf.MaxConns > 1 && !mc.supportsPooling() {
 		mc.logger.Warningf("MaxConns %d has no effect on %s transport (pooling not supported); using single connection",
 			mc.conf.MaxConns, clientType)
@@ -462,6 +673,13 @@ func New(conf Config) (mc *Client, err error) {
 			mc.conf.MinConns, mc.conf.MaxConns)
 		mc.conf.MinConns = mc.conf.MaxConns
 	}
+
+	if mc.retryHook.bound, err = decisionTimeout("RetryDecisionTimeout", mc.conf.RetryDecisionTimeout); err != nil {
+		return nil, err
+	}
+	mc.retryHook.name = "RetryPolicy.ShouldRetry"
+	// As many as the client keeps of its Dialer's connections.
+	mc.retryHook.limit = mc.abandonedConnLimit()
 
 	if len(mc.conf.AllowedFunctionCodes) > 0 {
 		// Own copy: the caller's slice must not change the list later.
@@ -520,8 +738,11 @@ func (mc *Client) Open() error {
 // OpenContext returns an error that matches ctx.Err() (errors.Is), closes
 // what it had dialled and leaves the client closed; the same holds when ctx
 // is done once the dials have succeeded. The dials are bounded by DialTimeout
-// (or its default) as well. A Config.Dialer ends a dial when its ctx ends
-// only if it honours ctx, as Dialer asks. The serial transports (rtu, ascii)
+// (or its default) as well. OpenContext does not wait for a Config.Dialer
+// that ignores its ctx: it returns when ctx ends or DialTimeout passes, and
+// closes the connection such a dial returns later. When the dial has already
+// failed by the time ctx is found done, the error matches the dial's error as
+// well. The serial transports (rtu, ascii)
 // open their device without a context: ctx is checked before and after.
 //
 // Close does not end an OpenContext in progress, as it does not end an Open:
@@ -566,8 +787,15 @@ func (mc *Client) open(ctx context.Context) error {
 		Suspect:  mc.suspectResponse(),
 
 		ResyncSuspect: mc.resyncSuspect(),
-		Connections:   mc.connectionObserver(),
+		Reporter:      mc.connReporter,
+
+		Defer:        mc.defersObservations(),
+		OnDropped:    mc.observationsDropped,
+		DialBound:    mc.dialBound(),
+		Gate:         mc.gate,
+		AppTransport: mc.conf.Dialer != nil,
 	})
+	defer mc.logTransportFailures()
 
 	if err := eng.Open(ctx); err != nil {
 		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
@@ -803,8 +1031,8 @@ func (mc *Client) dialTLS(ctx context.Context) (*tls.Conn, error) {
 	// The handshake signs with the private key of TLSClientCert, which may be
 	// the application's own crypto.Signer.
 	start := time.Now()
-	err = mc.call("TLS handshake", func() error { return sock.HandshakeContext(ctx) })
-	mc.reportTLSHandshake(connIDFrom(ctx), sock, time.Since(start), err)
+	err = mc.callIn(ctx, "TLS handshake", func() error { return sock.HandshakeContext(ctx) })
+	mc.reportTLSHandshake(ctx, connIDFrom(ctx), sock, time.Since(start), err)
 	if err != nil {
 		_ = sock.Close()
 		return nil, &dialError{op: "tls handshake", network: "tcp", addr: mc.endpoint, err: err}
@@ -814,17 +1042,14 @@ func (mc *Client) dialTLS(ctx context.Context) (*tls.Conn, error) {
 
 // tlsConfig returns the client TLS configuration. ServerName is the host part
 // of the endpoint, as tls.DialWithDialer derives it.
+// It is the one New built (see Config.ConfigureTLS).
 func (mc *Client) tlsConfig() *tls.Config {
-	host, _, err := net.SplitHostPort(mc.endpoint)
-	if err != nil {
-		host = mc.endpoint
+	if mc.tlsConf != nil {
+		return mc.tlsConf
 	}
-	return &tls.Config{
-		Certificates: []tls.Certificate{*mc.conf.TLSClientCert},
-		RootCAs:      mc.conf.TLSRootCAs,
-		MinVersion:   tls.VersionTLS12,
-		ServerName:   host,
-	}
+	// A Client the tests made without New: the configuration without a hook.
+	c, _ := newClientTLSConfig(&Config{TLSClientCert: mc.conf.TLSClientCert, TLSRootCAs: mc.conf.TLSRootCAs}, mc.endpoint)
+	return c
 }
 
 // dialSessionTransport dials and returns a new internal transport for the session engine.
@@ -947,49 +1172,159 @@ func (mc *Client) dialSessionTransport(ctx context.Context) (session.Transport[*
 // Close closes the underlying transport (or connection pool).
 // It is safe to call Close multiple times; subsequent calls are no-ops.
 //
-// There is no graceful drain: every connection is closed immediately, including
-// the ones requests are running on. Requests in flight, callers waiting for a
-// connection and requests waiting between two retry attempts return promptly
-// with ErrClientNotOpen. After Close returns, the client can be re-opened by
-// calling Open again.
+// Modbus has no release service, so Close is an abort with a bounded,
+// graceful drain (since v1.31.0). The client stops taking requests as soon
+// as Close is called: new requests, callers waiting for a connection (or
+// for a dial) and requests waiting between two retry attempts return
+// promptly with ErrClientNotOpen. The requests already exchanging with the
+// device are given until Config.Timeout to finish, and keep their outcome.
+// Those still running then are abandoned: the connections are closed under
+// them, they fail with ErrClientNotOpen (also one that gets its response
+// before its connection is closed, since v1.32.0), and they are counted in
+// ClientInfo.AbandonedRequests. Up to v1.30.0 Close closed the connections
+// at once, under every request in flight. After Close returns, the client
+// can be re-opened by calling Open again.
 //
 // Close acts on what Open has established. Called while an Open (or an
 // OpenContext) is still dialling it closes nothing and returns nil; that Open
 // then succeeds and the client is open (see Open).
 //
-// A Close called while another one is closing the connections returns once
-// that one has.
+// The connections are closed on a goroutine of the library, since closing a
+// connection of Config.Dialer runs the application's code. Close waits for
+// that at most Config.Timeout more: when the connections are still closing
+// then, it returns an error matching os.ErrDeadlineExceeded and the close
+// goes on. Close therefore returns within twice Config.Timeout. The closes
+// are reported to ClientConnectionMetrics, the failures of the connection's
+// methods logged and the TLS sessions stored (ClientSessionCache.Put) on the
+// client's lanes, goroutines of the library (since v1.31.0). Close waits for
+// what they have queued within the same bound, and counts a lane whose
+// callback is still running then in ClientInfo.AbandonedDeliveries until it
+// returns, and in AbandonedDeliveriesTotal (since v1.32.0; up to v1.31.0
+// Close neither waited for them nor counted them). Called from a callback of
+// the library (of this client or another), Close does not wait for the
+// lanes, which the callback may run on: it counts the ones that have not
+// delivered what was queued. A Close called while another one is closing
+// returns once that one has, or at the same deadline, with nil; so does a
+// Close that the Close of a Dialer connection makes.
 func (mc *Client) Close() error {
+	// Called from a callback, Close does not wait for the client's lanes:
+	// it may run on one (see settleLanes).
+	inside := appframe.Inside()
 	mc.lock.Lock()
 	eng := mc.state.engine
 	mc.state.engine = nil
 	if eng == nil {
-		wait := mc.state.closing
+		closing := mc.state.closing
 		mc.lock.Unlock()
-		if wait != nil {
-			<-wait
+		if closing != nil {
+			closing.wait()
 		}
 		return nil
 	}
-	done := make(chan struct{})
-	mc.state.closing = done
+	closing := &clientClosing{done: make(chan struct{}), drained: make(chan struct{})}
+	mc.state.closing = closing
 	mc.lock.Unlock()
 
-	// The connections are closed without the lock: closing one runs the
-	// application's code when it comes from Config.Dialer.
-	report, err := eng.CloseDeferred()
-
-	mc.lock.Lock()
-	if mc.state.closing == done {
-		mc.state.closing = nil
+	// A graceful drain first: Modbus has no release service, so the
+	// attempts in flight finish, within Config.Timeout, or are abandoned
+	// when the connections are closed under them, and counted. The
+	// connections then have Config.Timeout to close.
+	if n := eng.Drain(mc.conf.Timeout); n > 0 {
+		mc.abandonedRequests.Add(uint64(n))
 	}
-	mc.lock.Unlock()
-	close(done)
-	// The closes are reported once this Close has finished, so that
-	// ClientConnectionMetrics may call Close (which then returns at once).
-	report()
+	closing.deadline = time.Now().Add(mc.conf.Timeout)
+	close(closing.drained)
+
+	// state: closeWaiting until either the goroutine ends (closeEnded: this
+	// Close reports the closes) or this Close stops waiting (closeAbandoned:
+	// the goroutine reports them), whichever comes first.
+	var report func()
+	var err error
+	var state atomic.Int32
+	go func() {
+		defer func() {
+			mc.lock.Lock()
+			if mc.state.closing == closing {
+				mc.state.closing = nil
+			}
+			mc.lock.Unlock()
+			ended := state.CompareAndSwap(closeWaiting, closeEnded)
+			close(closing.done)
+			if !ended {
+				// This Close has returned: the closes are reported here.
+				if report != nil {
+					report()
+				}
+				mc.logTransportFailures()
+			}
+		}()
+		report, err = eng.CloseDeferred()
+	}()
+
+	if !closing.wait() && state.CompareAndSwap(closeWaiting, closeAbandoned) {
+		mc.abandonedCloses.Add(1)
+		mc.settleLanes(closing.deadline, inside)
+		return fmt.Errorf("modbus: the connections were still closing after %v: %w", mc.conf.Timeout, os.ErrDeadlineExceeded)
+	}
+	<-closing.done
+	// The closes are reported once the connections are closed, on the
+	// client's lanes, so that ClientConnectionMetrics may call Close (which
+	// then returns at once); Close then waits for the lanes within its
+	// bound, and counts what they still run.
+	if report != nil {
+		report()
+	}
+	mc.logTransportFailures()
+	mc.settleLanes(closing.deadline, inside)
 	return err
 }
+
+// settleLanes waits, until deadline, for the deliveries queued on the
+// client's lanes (ClientConnectionMetrics, the failure log, the
+// ClientSessionCache's Put) before it was called, and counts each lane that
+// has not delivered them by then in abandonedDeliveries, until its goroutine
+// ends, and in abandonedDeliveriesTotal: Close leaves it running in the
+// application's code. Called from a callback (inside), it does not wait, as
+// the callback may run on one of the lanes: it counts the lanes that have
+// not delivered them yet.
+func (mc *Client) settleLanes(deadline time.Time, inside bool) {
+	lanes := [...]*lane.Lane{mc.connReporter.Lane(), mc.failureLane, mc.sessionLane}
+	var marks [len(lanes)]uint64
+	for i, l := range lanes {
+		marks[i] = l.Mark()
+	}
+	var expired <-chan time.Time
+	if !inside {
+		t := time.NewTimer(time.Until(deadline))
+		defer t.Stop()
+		expired = t.C
+	} else {
+		expired = closedTime
+	}
+	for i, l := range lanes {
+		reached := l.Reached(marks[i])
+		select {
+		case <-reached:
+			continue
+		default:
+		}
+		select {
+		case <-reached:
+		case <-expired:
+			l.Abandon(&mc.abandonedDeliveries, &mc.abandonedDeliveriesTotal)
+			// The bound has passed: the lanes after this one are not
+			// waited for either.
+			expired = closedTime
+		}
+	}
+}
+
+// closedTime is a channel that is always closed.
+var closedTime = func() chan time.Time {
+	c := make(chan time.Time)
+	close(c)
+	return c
+}()
 
 // LastObservedTransactionID returns the most recently observed MBAP transaction ID
 // on this client instance. For RTU, ASCII and other non-MBAP transports it is always 0.
@@ -1028,11 +1363,91 @@ type ClientInfo struct {
 	PoolEnabled bool
 	// MaxConns is the configured maximum connection count.
 	MaxConns int
+	// MetricsExtensions says which optional extensions of ClientMetrics
+	// Config.Metrics implements, as New found them (see
+	// ClientMetricsExtensions). Since v1.24.0.
+	MetricsExtensions ClientMetricsExtensions
+	// EventsDropped counts, since New, the events requests did not log or
+	// report because one request made more than 256 of them while it held its
+	// connection: the events of a request are delivered once it has let its
+	// connection go (see Config.Metrics), and kept until then up to that
+	// bound. Each such loss is also logged at warning level. Since v1.29.0.
+	// Since v1.31.0 it also counts the connection events that
+	// ClientConnectionMetrics was too busy to take (256 wait at most; each
+	// such loss is logged too), and the TLS session tickets the
+	// ClientSessionCache of Config.ConfigureTLS was too busy to take. Since
+	// v1.32.0 it also counts the failures of a Config.Dialer connection's
+	// methods the failure log dropped (16 wait at most to be logged; each
+	// such loss is logged too), and every loss is counted when it happens,
+	// not once the callback that holds the lane returns.
+	EventsDropped uint64
+	// AbandonedDial is true while a re-dial of the single connection runs
+	// that no request waits for any more: the request that started it stopped
+	// waiting at its context or at Config.DialTimeout, and Config.Dialer or
+	// the TLS handshake has not returned. While it runs, a request that needs
+	// a connection waits for it, within its own bounds, instead of starting
+	// another (see Config.Dialer). Since v1.29.0. Since v1.32.0 it is true
+	// whenever AbandonedDials is not zero.
+	AbandonedDial bool
+	// AbandonedDials is the number of dials running that nothing waits for
+	// any more: such a re-dial of the single connection, and the dials of
+	// Open, OpenContext or of a pool connection whose caller stopped waiting
+	// at its context, at Config.DialTimeout or at Close, that have not
+	// returned. Since v1.32.0.
+	AbandonedDials int
+	// AbandonedDialsTotal counts, since New, the dials counted in
+	// AbandonedDials, whether or not they have returned since (a re-dial
+	// counts once). It never decreases. Since v1.32.0.
+	AbandonedDialsTotal uint64
+	// AbandonedConns is the number of Config.Dialer connections the client
+	// abandoned whose Read, Write or Close has not returned: one whose Read
+	// or Write did not return within 100 ms of the deadline the request set
+	// (Config.Timeout, or its context), or that was closed while one ran.
+	// While MaxConns+1 of them (2 for a single connection) still run, a
+	// request that needs a new connection fails at once with
+	// ErrRequestTimedOut instead of dialling. Since v1.30.0.
+	AbandonedConns int
+	// AbandonedConnsTotal counts, since New, the connections counted in
+	// AbandonedConns, whether or not their methods have returned since. It
+	// never decreases. Since v1.32.0.
+	AbandonedConnsTotal uint64
+	// AbandonedRequests is the number of requests a Close abandoned: they
+	// were exchanging with the device (or dialling for it) when Close began,
+	// and had not finished when its drain ended, Config.Timeout later; Close
+	// then closed the connections under them, and they failed with
+	// ErrClientNotOpen. Since v1.31.0. It is cumulative: a request counted
+	// has ended by the time Close returns, and needs no gauge.
+	AbandonedRequests uint64
+	// AbandonedCloses counts, since New, the Close calls that returned with
+	// an error matching os.ErrDeadlineExceeded because the connections they
+	// closed had not finished closing within Close's bound (see Close). It never decreases. Since v1.33.0 (counted, not exposed,
+	// since v1.31.0).
+	AbandonedCloses uint64
+	// AbandonedDeliveries is the number of the client's delivery goroutines
+	// that a Close left in the application's code, until they return: the
+	// one that calls ClientConnectionMetrics, the one that writes the
+	// failures of Config.Dialer connections to the Logger, and the one that
+	// calls the ClientSessionCache's Put (see Config.ConfigureTLS). Close
+	// waits for what they have to deliver once it has closed the
+	// connections (the closes it reports included), within the bound of its
+	// close (Config.Timeout); one that has not delivered it by then is
+	// counted until its goroutine has nothing left to deliver. A Close
+	// called from a callback does not wait for them and counts the ones that
+	// are still delivering. Since v1.32.0.
+	AbandonedDeliveries int
+	// AbandonedDeliveriesTotal counts, since New, the delivery goroutines
+	// counted in AbandonedDeliveries, whether or not they have returned
+	// since. It never decreases. Since v1.32.0.
+	AbandonedDeliveriesTotal uint64
+	// RetryDecisions counts the calls of the ShouldRetry of a RetryPolicy of
+	// the application (see Config.RetryDecisionTimeout). Since v1.32.0.
+	RetryDecisions DecisionStats
 }
 
 // Info returns a snapshot of the client's current diagnostic state.
 // It is safe for concurrent use.
 func (mc *Client) Info() ClientInfo {
+	dials := mc.gate.Abandoned()
 	mc.lock.Lock()
 	defer mc.lock.Unlock()
 	return ClientInfo{
@@ -1041,6 +1456,23 @@ func (mc *Client) Info() ClientInfo {
 		Transport:   mc.transportKind(),
 		PoolEnabled: mc.conf.MaxConns > 1 && mc.supportsPooling(),
 		MaxConns:    mc.conf.MaxConns,
+
+		MetricsExtensions: mc.metricsExtensions(),
+
+		EventsDropped:       mc.eventsDropped.Load(),
+		AbandonedDial:       dials > 0,
+		AbandonedDials:      dials,
+		AbandonedDialsTotal: mc.gate.AbandonedTotal(),
+		AbandonedConns:      int(mc.abandonedConns.Load()),
+		AbandonedConnsTotal: mc.abandonedConnsTotal.Load(),
+
+		AbandonedRequests: mc.abandonedRequests.Load(),
+		AbandonedCloses:   mc.abandonedCloses.Load(),
+
+		AbandonedDeliveries:      int(mc.abandonedDeliveries.Load()),
+		AbandonedDeliveriesTotal: mc.abandonedDeliveriesTotal.Load(),
+
+		RetryDecisions: mc.retryHook.stats(),
 	}
 }
 

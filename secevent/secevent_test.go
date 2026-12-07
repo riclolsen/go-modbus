@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -354,6 +355,41 @@ func TestCloseFromSinkDoesNotWait(t *testing.T) {
 	if d.OnGoroutine() {
 		t.Error("OnGoroutine is true outside the sink")
 	}
+}
+
+func TestCloseFromAnotherDispatcherDoesNotWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		blocked := make(chan struct{})
+		target, err := NewDispatcher(Config{Sink: SinkFunc(func(Event) { <-blocked })})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			close(blocked)
+			_ = target.Close(t.Context())
+		}()
+		target.Emit(Event{Kind: KindConnAccepted})
+		synctest.Wait()
+
+		closed := make(chan error, 1)
+		source, err := NewDispatcher(Config{Sink: SinkFunc(func(Event) {
+			closed <- target.Close(t.Context())
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer source.CloseNoWait()
+		source.Emit(Event{Kind: KindConnAccepted})
+		synctest.Wait()
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatalf("Close from the other dispatcher: %v", err)
+			}
+		default:
+			t.Fatal("Close waited for the other dispatcher")
+		}
+	})
 }
 
 func TestCloseHonoursContext(t *testing.T) {
