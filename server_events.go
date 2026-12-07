@@ -152,7 +152,7 @@ func (ms *Server) emitRefused(run *serverRun, id uint64, sock net.Conn, reason R
 		e.Detail = fmt.Sprintf("all %d client slots are taken", ms.conf.MaxClients)
 	case RejectPerHostLimit:
 		e.Kind = secevent.KindConnRejectedLimit
-		e.Detail = "the source reached its connection or admission limit"
+		e.Detail = fmt.Sprintf("the host has %d connections, the limit per host", ms.conf.MaxClientsPerHost)
 	case RejectAdmissionEvicted:
 		e.Kind = secevent.KindConnRejectedLimit
 		e.Detail = "closed to make room for a connection from a source below its admission share"
@@ -162,6 +162,14 @@ func (ms *Server) emitRefused(run *serverRun, id uint64, sock net.Conn, reason R
 	default:
 		return
 	}
+	run.emit(e)
+}
+
+func (ms *Server) emitAdmissionLimit(run *serverRun, id uint64, sock net.Conn) {
+	e := ms.eventBase(id, sock)
+	e.Kind = secevent.KindConnRejectedLimit
+	e.Action = secevent.ActionRejected
+	e.Detail = "the source reached its share of pending admissions"
 	run.emit(e)
 }
 

@@ -925,6 +925,22 @@ func TestServerEvents_PerHostLimit(t *testing.T) {
 	}
 }
 
+func TestServerEvents_AdmissionShareLimit(t *testing.T) {
+	c := &evCollector{}
+	p := e2eStart(t, "tcp+tls", e2eNewDevice(), e2eOpts{noOpen: true, server: chain(eventsOn(c), func(conf *ServerConfig) {
+		conf.MaxClients = 1
+		conf.MaxPendingPerHost = 1
+	})})
+	_ = dialRaw(t, p.server)
+	c.wait(t, secevent.KindConnAccepted)
+	second := dialRaw(t, p.server)
+	wantClosedUnanswered(t, second)
+	e := c.wait(t, secevent.KindConnRejectedLimit)
+	if e.Action != secevent.ActionRejected || !strings.Contains(e.Detail, "share of pending admissions") || e.Peer.RemoteAddr != addrPortOf(second.LocalAddr()) {
+		t.Errorf("rejected_limit: %+v", e)
+	}
+}
+
 // A connection that sends nothing within FirstRequestTimeout is reported as
 // one that sent no request, closed by the server.
 func TestServerEvents_FirstRequestTimeout(t *testing.T) {

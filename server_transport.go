@@ -99,6 +99,7 @@ func (ms *Server) admit(run *serverRun, sock net.Conn) {
 		ms.emitAccepted(run, uint64(id), sock)
 	}
 	accepted, perHost, stopping := false, false, false
+	sourceAtShare := false
 	var sc *serverConn
 	var share *runShare
 	var evicted net.Conn
@@ -122,6 +123,7 @@ func (ms *Server) admit(run *serverRun, sock net.Conn) {
 		case limit > 0 && ms.pendingClientsLocked(host) >= limit:
 			// Its source holds its share: it replaces nobody.
 			perHost = true
+			sourceAtShare = true
 		default:
 			if limit > 0 {
 				evicted, evictedID, evictedCancel, evictedEnd = ms.evictOverShareLocked()
@@ -199,7 +201,13 @@ func (ms *Server) admit(run *serverRun, sock net.Conn) {
 	case stopping:
 		end.do(func() { ms.emitUnserved(run, uint64(id), sock, "closed unserved: the server is stopping", nil) })
 	case perHost:
-		end.do(func() { ms.emitRefused(run, uint64(id), sock, RejectPerHostLimit) })
+		end.do(func() {
+			if sourceAtShare {
+				ms.emitAdmissionLimit(run, uint64(id), sock)
+				return
+			}
+			ms.emitRefused(run, uint64(id), sock, RejectPerHostLimit)
+		})
 		ms.acceptRefused(run, sock, id, RejectPerHostLimit,
 			"max. number of concurrent connections per host reached, rejecting %v", addr)
 	default:
