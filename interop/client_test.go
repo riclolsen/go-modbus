@@ -1010,9 +1010,10 @@ func readAndCheck(ctx context.Context, c *modbus.Client, fx *fixture, u uint8, i
 
 // TestClientConcurrentConnections runs sixteen go-modbus clients against one
 // reference server at the same time, each on its own connection, and then a
-// pooled client shared by many goroutines. Every client reads and checks, and
-// writes registers of its own; in the end all writes are there, read on yet
-// another connection: the state is shared by all connections.
+// pooled client shared by many goroutines, against a second server. Every
+// client reads and checks, and writes registers of its own; in the end all
+// writes are there, read on the first connection: the state is shared by all
+// connections.
 func TestClientConcurrentConnections(t *testing.T) {
 	forEachAdapter(t, func(t *testing.T, a adapter) {
 		fx := loadFixture(t, a)
@@ -1092,13 +1093,19 @@ func TestClientConcurrentConnections(t *testing.T) {
 				t.Errorf("the server saw %d connections, want %d", len(opened), clients)
 			}
 		}
+		wantState(t, "after the concurrent writes", conns[0], fx, coils, holding)
 		for _, c := range conns {
 			_ = c.Close()
 		}
 
-		// One client, a pool of connections, many goroutines.
+		// One client, a pool of connections, many goroutines. A server of
+		// its own: a reference server with exactly 16 client slots (the
+		// modbus-esp8266 adapter) can still hold the connections just
+		// closed when the pool dials, and drop the new ones. Without
+		// connection events there is nothing to wait for.
 		const poolSize, workers, each = 8, 32, 25
-		pool := newClient(t, srv, func(c *modbus.Config) { c.MaxConns = poolSize })
+		poolSrv := startServer(t, a)
+		pool := newClient(t, poolSrv, func(c *modbus.Config) { c.MaxConns = poolSize })
 		errs = make(chan error, workers)
 		for w := range workers {
 			wg.Go(func() {
@@ -1117,12 +1124,10 @@ func TestClientConcurrentConnections(t *testing.T) {
 			t.Error(err)
 		}
 		if a.has(t, featConnectionEvents) {
-			opened := srv.waitEvents(t, "connection-opened", clients+1, func(e event) bool { return e.name() == "connection-opened" })
-			if n := len(opened) - clients; n < 1 || n > poolSize {
+			opened := poolSrv.waitEvents(t, "connection-opened", 1, func(e event) bool { return e.name() == "connection-opened" })
+			if n := len(opened); n < 1 || n > poolSize {
 				t.Errorf("the pool opened %d connections, want 1..%d", n, poolSize)
 			}
 		}
-
-		wantState(t, "after the concurrent writes", pool, fx, coils, holding)
 	})
 }
