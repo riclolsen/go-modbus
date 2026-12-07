@@ -7,12 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/otfabric/go-modbus/internal/appframe"
 	"github.com/otfabric/go-modbus/internal/callback"
-	"github.com/otfabric/go-modbus/internal/goid"
 )
 
 // Defaults of Config.
@@ -82,7 +83,6 @@ type Dispatcher struct {
 	wake  chan struct{}
 	stop  chan struct{}
 	done  chan struct{}
-	gid   atomic.Uint64
 	once  sync.Once
 
 	mu     sync.Mutex
@@ -224,9 +224,11 @@ func (d *Dispatcher) enqueueLocked(e Event) {
 	}
 }
 
+var dispatcherRunEntry = reflect.ValueOf((*Dispatcher).run).Pointer()
+
+//go:noinline
 func (d *Dispatcher) run() {
 	defer close(d.done)
-	d.gid.Store(goid.ID())
 	// The timer runs only while windows are open: an idle dispatcher does
 	// not wake up. Emit signals d.wake when the first window opens.
 	iv := min(max(d.window/2, 5*time.Millisecond), time.Second)
@@ -379,10 +381,11 @@ func (d *Dispatcher) Stats() Stats {
 	return s
 }
 
-// OnGoroutine reports whether the caller runs on the dispatcher's goroutine,
-// that is, inside the sink.
+// OnGoroutine reports whether the caller is on a dispatcher's delivery
+// goroutine. The stack identifies the delivery loop, so a callback of any
+// dispatcher is recognized.
 func (d *Dispatcher) OnGoroutine() bool {
-	return d != nil && d.gid.Load() == goid.ID()
+	return d != nil && appframe.HasFrame(dispatcherRunEntry)
 }
 
 // CloseNoWait stops the dispatcher accepting events. The events already
@@ -400,9 +403,8 @@ func (d *Dispatcher) CloseNoWait() {
 }
 
 // Close stops the dispatcher accepting events and waits until the ones queued
-// have been delivered, or ctx ends. Called from the sink itself it does not
-// wait (it would wait for itself): the queued events are delivered after the
-// sink returns.
+// have been delivered, or ctx ends. Called from a dispatcher callback, it
+// starts draining and returns without waiting.
 func (d *Dispatcher) Close(ctx context.Context) error {
 	if d == nil {
 		return nil

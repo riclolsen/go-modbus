@@ -5,7 +5,6 @@ package modbus
 import (
 	"context"
 	"net"
-	"sync"
 	"testing"
 )
 
@@ -72,6 +71,7 @@ func TestServerConnectionMetrics_TLSHandshakeEvicted(t *testing.T) {
 	dev.setHolding(1, 0x0101)
 	p := e2eStart(t, "tcp+tls", dev, e2eOpts{noOpen: true, server: func(c *ServerConfig) {
 		c.MaxClients = 1
+		c.MaxPendingPerHost = UnlimitedPendingPerHost // one source
 		c.Metrics = m
 	}})
 	pending := dialRaw(t, p.server)
@@ -141,9 +141,9 @@ func TestServerAccept_ConnectionDuringStopIsNotReported(t *testing.T) {
 	// One connection, then net.ErrClosed. The server is not started, as when
 	// Shutdown has run between Accept and the admission.
 	ln := &scriptedListener{script: []error{nil}}
-	run := &serverRun{listener: ln, wg: &sync.WaitGroup{}}
-	run.ctx, run.cancel = context.WithCancel(context.Background())
-	defer run.cancel()
+	run := &serverRun{listener: ln, wg: &runGroup{}}
+	run.ctx, run.cancel = context.WithCancelCause(context.Background())
+	defer run.cancel(nil)
 	run.wg.Add(1)
 	ms.acceptTCPClients(run)
 	run.wg.Wait()
@@ -166,6 +166,7 @@ func TestRejectReason_String(t *testing.T) {
 		RejectNotAllowed:          "not allowed",
 		RejectPerHostLimit:        "per-host limit",
 		RejectNotAuthorized:       "not authorized",
+		RejectAdmissionEvicted:    "admission evicted",
 		0:                         "RejectReason(0)",
 		200:                       "RejectReason(200)",
 	} {

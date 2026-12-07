@@ -25,6 +25,9 @@ references that declare the transport. The server has Modbus TCP only.
 Modbus over TLS, RTU and ASCII on a serial line, RTU over UDP and ASCII
 over TCP are covered by this repository's own tests only.
 
+The fork's security event delivery is local to the server. Its TCP and TLS
+admission and shutdown events are covered by `server_events_test.go`.
+
 ## Function codes
 
 | FC | Name | Client | Server |

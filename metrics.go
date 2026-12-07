@@ -49,10 +49,16 @@ type ClientMetrics interface {
 // AttemptMetrics is an optional extension of ClientMetrics that provides per-attempt
 // visibility into retries and reconnects. If the value assigned to Config.Metrics
 // also implements AttemptMetrics, the library calls its methods for every individual
-// attempt and dial within a retried request. Implementations must be non-blocking,
-// and must not make requests on the same client: on a single connection the
-// methods run while the request holds that connection. As for ClientMetrics, a
-// method that does not return normally is logged, and the request goes on.
+// attempt and dial within a retried request. As for ClientMetrics, a method
+// that does not return normally is logged, and the request goes on.
+//
+// The methods run on the goroutine executing the request, after the attempt
+// or the dial they report, once the request has let its connection go (the
+// turn of the single connection, or its pool slot): one that blocks delays its
+// own request only, and may make requests on the same client. OnRetryDial of
+// a re-dial the request stopped waiting for runs on the dial's goroutine once
+// the dial has returned. Since v1.29.0; up to v1.28.0 they ran while the
+// request held its connection, and had to be non-blocking.
 type AttemptMetrics interface {
 	// OnAttempt is called after each individual transport attempt (including the first).
 	// attempt is the zero-based attempt index (0 = first try). err is the error
@@ -87,23 +93,37 @@ type AttemptMetrics interface {
 // any value from 0 to 255 can arrive. A method that does not return normally
 // is stopped there and logged at error level with its stack, as for a handler
 // method; the request is then served and answered as if the method had
-// returned, and the other methods are still called for it.
+// returned, and the other methods are still called for it. A method that
+// calls runtime.Goexit ends the connection (CloseCallbackExited); the
+// request's outcome is then reported to OnError with ErrCallbackExited.
 //
 // A method may call Stop or Shutdown on the server that calls it; see
 // RequestHandler.
+//
+// The optional extensions below are found by type assertion on
+// ServerConfig.Metrics: a type that wraps a ServerMetrics must implement and
+// forward the ones of the value it wraps, or the server does not see them
+// (Server.MetricsExtensions says which it found).
 type ServerMetrics interface {
-	// OnRequest is called immediately before the handler is invoked.
-	// unitID and functionCode identify the incoming request.
+	// OnRequest is called once for every request the server read, as soon as
+	// it was framed: before the server checked it, asked
+	// ServerConfig.Authorizer about it or handed it to a handler. A request
+	// it reports may be malformed, of a function code no handler serves, or
+	// refused; it is not a record that a handler ran. unitID and
+	// functionCode are as the client sent them.
 	OnRequest(unitID uint8, functionCode FunctionCode)
 
-	// OnResponse is called after the handler returns without error.
-	// duration is the handler execution time.
+	// OnResponse is called after the handler returned without error, before
+	// the response is written. duration runs from OnRequest: the checks and
+	// the authorizer are part of it.
 	OnResponse(unitID uint8, functionCode FunctionCode, duration time.Duration)
 
-	// OnError is called when the handler returns an error, and when the server
-	// answers with an exception of its own: ErrIllegalFunction for a function
-	// code it does not serve, ErrServerDeviceFailure for a response too large
-	// to send. duration is the handler execution time.
+	// OnError is called when the handler returns an error, when the server
+	// answers with an exception of its own (ErrIllegalFunction for a
+	// function code it does not serve, ErrServerDeviceFailure for a response
+	// too large to send, ErrIllegalDataValue for a malformed request), and
+	// for a request ServerConfig.Authorizer refused (an error matching
+	// ErrNotAuthorized). duration runs from OnRequest.
 	OnError(unitID uint8, functionCode FunctionCode, duration time.Duration, err error)
 }
 
@@ -115,11 +135,15 @@ type ServerMetrics interface {
 //   - a connection it accepted when every slot was taken, which it closes at
 //     once (RejectMaxClients);
 //   - on tcp+tls, a connection whose TLS handshake had not completed, which it
-//     closed to make room for a newer one (RejectTLSHandshakeEvicted).
+//     closed to make room for a newer one (RejectTLSHandshakeEvicted);
+//   - on tcp, a connection waiting for its turn to be asked about by
+//     ServerConfig.AllowClient, which it closed to make room for a newer one
+//     (RejectAdmissionEvicted, since v1.28.0).
 //
 // It is also called for a connection ServerConfig.AllowClient refused
-// (RejectNotAllowed) and for one beyond ServerConfig.MaxClientsPerHost
-// (RejectPerHostLimit), both closed as soon as they were accepted, and for a
+// (RejectNotAllowed), closed before anything was read from it, for one beyond
+// ServerConfig.MaxClientsPerHost (RejectPerHostLimit), closed as soon as it
+// was accepted, and for a
 // tcp+tls connection ServerConfig.ConnectionAuthorizer refused after its
 // handshake (RejectNotAuthorized).
 //
@@ -127,9 +151,15 @@ type ServerMetrics interface {
 // close for any other reason, are not reported.
 //
 // addr is the remote address of the connection (host:port). The method is
-// called after the connection was closed, with no lock held: on the server's
-// accept loop, which it delays, except for RejectNotAuthorized, which is
-// reported on the connection's goroutine. It must be non-blocking.
+// called after the connection was closed, with no lock held. RejectNotAllowed
+// and RejectNotAuthorized are reported on the connection's goroutine. The
+// refusals of the accept loop (RejectMaxClients, RejectPerHostLimit,
+// RejectTLSHandshakeEvicted, RejectAdmissionEvicted) are reported in order by a goroutine of the
+// server, never by the accept loop, which does not wait for them: while the
+// method is slow at most 64 such events wait and the others are dropped and
+// counted (see Logger), and after a Shutdown that returned because its
+// context ended the events still waiting are dropped. It should return
+// quickly.
 // Like the ServerMetrics methods, a method that does not return normally is
 // logged at error level with the stack, and the server goes on as if it had
 // returned. It may call Stop or Shutdown (see RequestHandler).
@@ -209,12 +239,22 @@ const (
 	// in full within ServerConfig.FrameTimeout of its first byte (err wraps
 	// os.ErrDeadlineExceeded). Only with FrameTimeout set.
 	CloseFrameTimeout
+	// CloseByApplication is a connection the application closed with
+	// Server.CloseConnection: err is ErrConnectionClosed. Since v1.24.0.
+	CloseByApplication
+	// CloseCallbackExited is a connection closed because a callback the
+	// server ran on its goroutine (a handler method, ServerConfig.Authorizer,
+	// a method of ServerConfig.Metrics, the Logger, ServerConfig.PDUTap)
+	// called runtime.Goexit: err is ErrCallbackExited. The request in
+	// progress is not answered. Since v1.24.0.
+	CloseCallbackExited
 )
 
 // String returns the name of the reason ("client closed", "idle timeout",
 // "malformed frame", "protocol error", "write failed", "read failed", "server
-// stopped", "first request timeout", "frame timeout"), or "CloseReason(n)"
-// for a value without one.
+// stopped", "first request timeout", "frame timeout", "closed by
+// application", "callback exited"), or "CloseReason(n)" for a value without
+// one.
 func (r CloseReason) String() string {
 	switch r {
 	case CloseClientClosed:
@@ -235,6 +275,10 @@ func (r CloseReason) String() string {
 		return "first request timeout"
 	case CloseFrameTimeout:
 		return "frame timeout"
+	case CloseByApplication:
+		return "closed by application"
+	case CloseCallbackExited:
+		return "callback exited"
 	default:
 		return "CloseReason(" + strconv.Itoa(int(r)) + ")"
 	}
@@ -247,31 +291,40 @@ type RejectReason uint8
 const (
 	// RejectMaxClients is a connection the server closed as soon as it was
 	// accepted, because every ServerConfig.MaxClients slot was taken: by
-	// connections that completed their TLS handshake on tcp+tls, by any
-	// connection on tcp.
+	// connections that completed their TLS handshake on tcp+tls, or that
+	// could not be replaced (see ServerConfig.MaxClients), by any connection
+	// on tcp.
 	RejectMaxClients RejectReason = iota + 1
 	// RejectTLSHandshakeEvicted is a tcp+tls connection whose TLS handshake had
 	// not completed, closed to make room for a newer connection (see
-	// ServerConfig.MaxClients).
+	// ServerConfig.MaxClients and ServerConfig.MaxPendingPerHost).
 	RejectTLSHandshakeEvicted
-	// RejectNotAllowed is a tcp or tcp+tls connection the server closed as soon
-	// as it was accepted, because ServerConfig.AllowClient refused it.
+	// RejectNotAllowed is a tcp or tcp+tls connection the server closed before
+	// anything was read from it, because ServerConfig.AllowClient refused it.
 	RejectNotAllowed
 	// RejectPerHostLimit is a tcp or tcp+tls connection the server closed as
-	// soon as it was accepted, because its host already had
-	// ServerConfig.MaxClientsPerHost connections.
+	// soon as it was accepted, because its source (an IPv4 address or an
+	// IPv6 /64) already held ServerConfig.MaxClientsPerHost connections or,
+	// with every slot taken, its share of connections in admission
+	// (ServerConfig.MaxPendingPerHost, since v1.28.0).
 	RejectPerHostLimit
 	// RejectNotAuthorized is a tcp+tls connection whose TLS handshake
 	// completed, closed before it was served because
 	// ServerConfig.ConnectionAuthorizer refused it (or did not return
 	// normally). ServerConnectionEvent.Err says why. Since v1.23.0.
 	RejectNotAuthorized
+	// RejectAdmissionEvicted is a tcp connection that was waiting for its
+	// turn to be asked about by ServerConfig.AllowClient, closed to make
+	// room for a connection from a source below its share (see
+	// ServerConfig.MaxPendingPerHost). Nothing was read from it, and
+	// AllowClient was not asked. On tcp+tls such a connection is reported as
+	// RejectTLSHandshakeEvicted. Since v1.28.0.
+	RejectAdmissionEvicted
 )
 
 // String returns the name of the reason ("max clients", "tls handshake
-// evicted", "not allowed", "per-host limit", "not authorized"), or
-// "RejectReason(n)" for a
-// value without one.
+// evicted", "not allowed", "per-host limit", "not authorized", "admission
+// evicted"), or "RejectReason(n)" for a value without one.
 func (r RejectReason) String() string {
 	switch r {
 	case RejectMaxClients:
@@ -284,6 +337,8 @@ func (r RejectReason) String() string {
 		return "per-host limit"
 	case RejectNotAuthorized:
 		return "not authorized"
+	case RejectAdmissionEvicted:
+		return "admission evicted"
 	default:
 		return "RejectReason(" + strconv.Itoa(int(r)) + ")"
 	}

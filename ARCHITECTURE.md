@@ -107,10 +107,18 @@ turn is held while a `PDUTap` or a `ClientMetrics` outcome hook runs; `AttemptMe
 hooks run while the request holds its connection.
 
 On the server, `Server.lock` guards `started`, the connection lists and the fields of
-the current run; it is never held while a handler or a `ServerMetrics` hook runs. Each
-`Start` creates a `serverRun` (stop context, listener, WaitGroup) that the accept loop
-and the connection goroutines of that cycle are counted in; `Shutdown` waits for that
-WaitGroup, which is why it cannot be waited for from a handler or a hook.
+the current run; it is never held while a handler or a `ServerMetrics` hook runs, nor
+while a client socket is closed (`Shutdown` copies the list under it and closes the
+sockets after, the TLS ones concurrently, within its context; `CloseConnection` also closes
+after unlocking). Each
+`Start` creates a `serverRun` (stop context, listener, WaitGroup) that the accept loop,
+the connection goroutines and the goroutine that delivers the accept loop's events of
+that cycle are counted in; `Shutdown` waits for that WaitGroup, which is why it cannot
+be waited for from a handler or a hook. The accept loop runs no application code
+(since v1.27.0): it gives a connection its slot and its goroutine, which asks
+`AllowClient`, and hands its refusals and failed `Accept` calls, with their log
+entries, to a bounded queue (64 events; more are dropped and counted) that one
+goroutine of the run delivers in order.
 
 ### Request/response flow
 

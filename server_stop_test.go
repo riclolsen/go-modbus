@@ -12,8 +12,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/otfabric/go-modbus/internal/goid"
 )
 
 // Row L10 of the lifecycle matrix in TESTING.md, server: Stop and Shutdown
@@ -23,14 +21,15 @@ import (
 // loop); a Stop on any other goroutine still waits for them all.
 
 // shutdownWaits reports whether the Shutdown called on goroutine caller is
-// waiting for the server's goroutines: the goroutine it starts for that is
-// blocked in WaitGroup.Wait. It reads the stacks of all goroutines, as
-// testenv-style checks do, so that a test knows Shutdown is waiting instead of
-// guessing it from a Shutdown that has not returned yet.
+// waiting for the server's goroutines: that goroutine is blocked in the
+// select of Shutdown (since v1.29.0 no goroutine waits on its behalf). It
+// reads the stacks of all goroutines, as testenv-style checks do, so that a
+// test knows Shutdown is waiting instead of guessing it from a Shutdown that
+// has not returned yet.
 func shutdownWaits(caller uint64) bool {
-	created := fmt.Sprintf("created by github.com/otfabric/go-modbus.(*Server).Shutdown in goroutine %d\n", caller)
+	header := fmt.Sprintf("goroutine %d [select", caller)
 	for g := range strings.SplitSeq(chaosAllStacks(), "\n\n") {
-		if strings.Contains(g, "sync.(*WaitGroup).Wait(") && strings.Contains(g, created) {
+		if strings.HasPrefix(g, header) && strings.Contains(g, "go-modbus.(*Server).Shutdown(") {
 			return true
 		}
 	}
@@ -150,7 +149,9 @@ func TestServerL10_CallbackStopsTheServer(t *testing.T) {
 // L10, server. A Stop or Shutdown called from a handler, or from a hook, waits
 // for the handlers of the other connections: it returns once the one in
 // progress has returned (Stop, Shutdown with a context that does not end), or
-// when its context ends, with that context's error.
+// when its context ends, with that context's error. Either waits at most
+// ServerConfig.StopTimeout (TestServerC4_StopBoundedWhileHandlerIgnoresTheStop);
+// the handlers here return well within it.
 func TestServerL10_CallbackStopWaitsForOtherConnections(t *testing.T) {
 	for _, site := range []string{"handler", "OnResponse"} {
 		for _, until := range []string{"handler returns", "context ends"} {
@@ -161,7 +162,7 @@ func TestServerL10_CallbackStopWaitsForOtherConnections(t *testing.T) {
 				var caller atomic.Uint64
 				returned := make(chan error, 1)
 				stop := func() {
-					caller.Store(goid.ID())
+					caller.Store(testGoroutineID())
 					if until == "context ends" {
 						returned <- ms.Shutdown(ctx)
 					} else {
@@ -247,7 +248,9 @@ func TestServerL10_CallbackStopWaitsForOtherConnections(t *testing.T) {
 
 // L10, server. A Stop on a goroutine the server does not run, whether a
 // handler started it (go srv.Stop()) or not, waits for the handler in
-// progress, and returns once it has returned.
+// progress, and returns once it has returned, within ServerConfig.StopTimeout
+// (a handler that does not return by then:
+// TestServerC4_StopBoundedWhileHandlerIgnoresTheStop).
 func TestServerL10_StopOnAnotherGoroutineWaitsForTheHandler(t *testing.T) {
 	for _, from := range []string{"started by the handler", "the test"} {
 		t.Run(from, func(t *testing.T) {
@@ -255,7 +258,7 @@ func TestServerL10_StopOnAnotherGoroutineWaitsForTheHandler(t *testing.T) {
 			var caller atomic.Uint64
 			stopped := make(chan error, 1)
 			stop := func() {
-				caller.Store(goid.ID())
+				caller.Store(testGoroutineID())
 				stopped <- ms.Stop()
 			}
 			entered := make(chan struct{})

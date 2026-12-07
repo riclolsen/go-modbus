@@ -1,6 +1,596 @@
 # go-modbus Releases
 
+## v1.34.0
+
+Merges upstream v1.33.0 and the subsequent engineering policy 1.10 update into the fork. The upstream changes since v1.23.1 are listed below. See [docs/upgrading.md](docs/upgrading.md) for changes to callback timeouts, admission and shutdown.
+
+- The fork retains `ServerConfig.Security`, `Server.SecurityStats`, and the `secevent` package. Connection events now follow upstream admission, eviction, and bounded shutdown.
+- Security event dispatcher shutdown detects sink callbacks by their stack frame. A close called from a dispatcher callback starts the drain and returns without waiting, including calls across dispatchers. An owned dispatcher gets up to five seconds to drain within the server shutdown deadline. A slow sink can continue draining after the server returns.
+
+---
+
+## v1.33.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.32.0
+
+Minor release with the findings of the independent review of v1.32.0: the limit of concurrent `RetryPolicy.ShouldRetry` calls holds when requests fail at the same time, a `Config.Dialer` connection stops counting against the client's connections as soon as its `Close` returns, `Config.DialTimeout` and `ServerConfig.TLSHandshakeTimeout` are capped, and a server TLS handshake that runs past its timeout is counted. Nothing changes on the wire. The behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+### Added
+
+- `Server.TLSHandshakesPastDeadline` and `TLSHandshakesPastDeadlineTotal`: the TLS handshakes still running more than `TLSHandshakeTimeout` plus 100 ms after they began, which only the application's code (a verification callback of `ConfigureTLS`, the key of `TLSServerCert`) can keep running.
+- `Server.AbandonedCloses` and `ClientInfo.AbandonedCloses`: the closes a `Shutdown` gave up on, and the `Close` calls that returned with the connections still closing. Counted since v1.31.0, exposed now.
+
+### Changed
+
+- `MaxTimeout` (10 min) is also the largest `Config.DialTimeout` and `ServerConfig.TLSHandshakeTimeout`.
+- `DecisionStats.Abandoned` never reads below zero while a call returns at its bound.
+
+### Fixed
+
+- At most MaxConns+1 calls of an application's `ShouldRetry` run at once, as `Config.RetryDecisionTimeout` documents. Requests that failed at the same time could each start a call, because the limit counted only the calls already abandoned; it now counts every call that runs.
+- A `Config.Dialer` connection no longer counts against the client's MaxConns+1 connections once its `Close` has returned. Before, it counted until its idle goroutines had ended, and a dial made at that moment could fail with `ErrRequestTimedOut` ("0 Config.Dialer connections were abandoned").
+
+### Breaking
+
+Behaviour changes in a minor, as fixes of findings of the independent review of v1.32.0. No option restores the previous behaviour. See [docs/upgrading.md](docs/upgrading.md).
+
+- **Caps on `DialTimeout` and `TLSHandshakeTimeout`.** Before: any positive value. Now: above `MaxTimeout` (10 min) is a configuration error from `New`, `NewServer` and the `Validate` functions. Who notices: an application that gives a dial or a TLS handshake more than 10 minutes, or passes a user's value through unchecked.
+- **`ShouldRetry` concurrency.** Before: requests that failed at the same time could each call the application's `ShouldRetry`. Now: while MaxConns+1 calls of it run (2 for a single connection), a further request is not retried and fails closed with `ErrDecisionTimedOut`, counted in `RetryDecisions.NotCalled`. Who notices: a client with a `ShouldRetry` that takes time and many concurrent failing requests.
+
+**Consumer assessment.** The otfabric modules that require go-modbus (go-modbus-identity and `cmd/modbusid`, go-modbus-trace, go-sunspec, modbus-gateway, modbus-interop `own/go-modbus`, modbus-simulator, modbusctl, sunspec-explorer, sunspec-interop `own/go-sunspec`, sunspecctl) set no `RetryPolicy` of the application, and none sets `TLSHandshakeTimeout`. Their `DialTimeout` values are fixed or bounded below 10 minutes (modbusctl at most 65.5 s, sunspecctl 5 s, sunspec-explorer at most 60 s), except the modbus-interop `own/go-modbus` adapter, whose `--connect-timeout-ms` (like its `--timeout-ms`, capped since v1.32.0) accepts up to one hour: a value above 10 minutes now fails there as `connect-failed`; the harness passes at most 5 s. Searched in each at its default branch on 2026-12-05. No consumer needs a change.
+
+### Tests
+
+Each test below fails at v1.32.0 by its logic, unless it says it is a guard; they were run against v1.32.0 with inert stubs for the new identifiers, and the output is kept with the PR.
+
+- `bounds133_test.go`: `TestClientC1_RetryDecisionLimitUnderConcurrency` (8 requests failing at once on a single connection: at most 2 `ShouldRetry` calls, the others not called; at v1.32.0, 3 to 8 calls in 20 runs); `TestBudgets_DialAndHandshakeCapped`; `TestDialerConn_CloseLeavesLiveConns`; `TestServerC1_TLSVerifyPastTheHandshakeDeadline`, with the guard `TestServerTLSHandshakeInTimeNotCounted`; `TestDecisionError_AtTheLimit` (new error text, no port).
+- The tests that read the two close counters read `ClientInfo.AbandonedCloses` and `Server.AbandonedCloses`; the `Open` context tests (`client_opencontext_test.go`) use `DialTimeout` `MaxTimeout` (was 1 h).
+- The new concurrency tests were run 50 times at `-cpu 2` and `-cpu 4`, with and without `-race`.
+- [TESTING.md](TESTING.md#callback-isolation-matrix-c1c12) lists them in rows C1 and C5.
+
+---
+
+## v1.32.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.31.0
+
+Minor release that closes the blocking findings of the independent review of v1.31.0 against otfabric/engineering policy 1.10 (CONC-R01, CONC-R02): the library no longer identifies goroutines, every gauge of abandoned work has a cumulative total, the client's delivery lanes belong to the client and are accounted for at `Close`, drops are counted when they happen, the server's TLS reader runs no application code, the decision hooks run with a bound of the library's and fail closed, and an attempt whose outcome is unknown is never retried. Nothing changes on the wire. The behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+- **No goroutine identity.** `internal/goid`, which parsed goroutine IDs out of `runtime.Stack`, is removed. The server recognises a `Stop` or `Shutdown` made from a callback, and the client a `Close` made from one, by the entry PC of the library's own frame on the caller's stack (`internal/appframe`), never by goroutine ID; what it cannot tell apart is waited for within the library's bound and counted.
+- **Decision hooks.** `ServerConfig.AllowClient`, `Authorizer` and `ConnectionAuthorizer`, and the `ShouldRetry` of an application's `RetryPolicy`, run on a goroutine of the library's that the caller waits for at most a bound (default `DefaultDecisionTimeout`, 5 s; at most `MaxDecisionTimeout`, 1 min). A hook that does not return in time, panics, exits or cannot be called fails closed, and is counted.
+- **Accounting.** Totals beside every gauge (`AbandonedConnsTotal`, `AbandonedDialsTotal`, `AbandonedCallbacksTotal`, `AbandonedDeliveriesTotal`); `Close` counts the delivery lanes it leaves running; `EventsDropped` counts a drop when it happens, the failure log's included; a request `Close` counted as abandoned fails, whatever its own outcome.
+- **Finite budgets.** `Config.Timeout` and `ServerConfig.StopTimeout` are capped at 10 min, and an `ExponentialBackoff` whose `MaxAttempts` is zero retries three times, not without limit.
+- The repository's policy pin is not moved by this release.
+
+### Added
+
+- `DefaultDecisionTimeout`, `MaxDecisionTimeout`, `ErrDecisionTimedOut`, `DecisionStats`, `ServerDecisionStats` and `Server.DecisionStats`: the bound of the decision hooks, its error, and the counts of their calls (running, abandoned, abandoned in total, late, not called).
+- `ServerConfig.AllowClientTimeout`, `AuthorizerTimeout` and `ConnectionAuthorizerTimeout`; `Config.RetryDecisionTimeout`; `ClientInfo.RetryDecisions`.
+- `Server.AbandonedCallbacksTotal`; `ClientInfo.AbandonedConnsTotal`, `AbandonedDials`, `AbandonedDialsTotal`, `AbandonedDeliveries` and `AbandonedDeliveriesTotal`.
+- `MaxTimeout`, `MaxStopTimeout` (10 min each) and `DefaultMaxAttempts` (3).
+
+### Changed
+
+- Server: `Stop` and `Shutdown` called from a callback of the library wait until at most one share of the server's goroutines runs (the caller's, when the callback is this server's), within `StopTimeout`, then leave it running, counted in `AbandonedCallbacks` until it returns and in `AbandonedCallbacksTotal`. Up to v1.31.0 the server excluded the caller's goroutines by goroutine ID.
+- Client: a request made from a re-dial's `Config.Dialer`, or from a `Dialer` connection's method, with a context of its own (not the dial's) waits for the turn within that context; the request it runs in ends at its own bound and gives the turn up. A request made with the dial's context still fails at once with `ErrReentrantRequest`.
+- Client: `ClientConnectionMetrics` is called on one lane of the client's, across `Open` and `Close`, one call at a time. `Close` reports its closes, then waits for the three lanes (connection events, failure log, `ClientSessionCache.Put`) within its bound, and counts a lane still in the application's code in `ClientInfo.AbandonedDeliveries` until it is idle, and in `AbandonedDeliveriesTotal`. A `Close` called from a callback does not wait for them and counts the ones not done.
+- Client: `ClientInfo.EventsDropped` counts each drop when it happens (up to v1.31.0 the lanes added theirs once the callback that held them returned), and counts the failures of `Dialer` connection methods the failure log dropped (up to v1.31.0 only logged).
+- Server: a connection refused while a decision hook it stopped waiting for still runs is closed at once; its slot and its share of the server's cycle are kept until the call returns, and its context ends then.
+
+### Fixed
+
+- A request that `Close` counted in `AbandonedRequests` could still return its own success when its response arrived before the connection was closed, leaving the count one too high. It now fails with `ErrClientNotOpen`.
+
+### Breaking
+
+Behaviour changes in a minor, as fixes of findings of the independent review of v1.31.0 (ADR-0021 of otfabric/engineering): a decision hook could hold its connection or request without a bound of the library's, an unknown outcome could be retried and hidden, the library recognised goroutines by ID, `MaxAttempts` 0 retried without limit, and finite budgets had no cap. No option restores the previous behaviour. See [docs/upgrading.md](docs/upgrading.md).
+
+- **Decision hooks are bounded and fail closed.** Before: `AllowClient`, `Authorizer`, `ConnectionAuthorizer` and an application's `ShouldRetry` ran on the connection's or the request's goroutine, which waited for them without a bound of the library's. Now: each call runs on a goroutine of the library's and is waited for at most its timeout (default 5 s): the connection is refused, the request answered with Server Device Failure, or the request not retried, with an error matching `ErrDecisionTimedOut`; the call goes on, its late decision is discarded and counted. Who notices: a hook that consults something slower than 5 s (raise its timeout, at most 1 min), and code that relied on a slow `ShouldRetry` to pace retries.
+- **`ErrOutcomeUnknown` is never retried.** Before: `NewExponentialBackoff` with `RetryOnTimeout` retried an attempt abandoned mid-write, and the request could return nil while the abandoned write landed later. Now: the request returns that error, whatever the policy; an application's `ShouldRetry` is not asked. Who notices: clients with `RetryOnTimeout` and a `Config.Dialer` whose connections ignore their deadlines.
+- **`MaxAttempts` 0 is 3 retries.** Before: `ExponentialBackoff(base, max, 0)` and `NewExponentialBackoff` with `MaxAttempts` 0 (or negative) retried without limit. Now: they retry `DefaultMaxAttempts` (3) times. Who notices: code that relied on endless retries bounded only by its context; pass a large `MaxAttempts` explicitly.
+- **Caps on finite budgets.** Before: `Config.Timeout` and `ServerConfig.StopTimeout` took any positive value. Now: above 10 min (`MaxTimeout`, `MaxStopTimeout`) is a configuration error, as is a decision timeout above 1 min or negative. Who notices: an application that passes a user's timeout through unchecked (sunspecctl `--timeout` above 10 min).
+- **Server `ConfigureTLS` may not set `Rand`.** Before: the server took it, and crypto/tls read it on the connection's reader for an alert it sent from `Read` with a TLS 1.2 CBC suite, where a `Rand` that blocked held the reader. Now: `NewServer` returns a configuration error; crypto/rand is used. Who notices: a server whose `ConfigureTLS` sets `Rand` (the client has refused it since v1.31.0).
+- **No goroutine identity.** Before: a request made on the goroutine of a re-dial or of a `Dialer` connection's method failed at once with `ErrReentrantRequest`, whatever its context; a `Stop` from a handler waited for every goroutine of the server but the caller's. Now: such a request with another context waits within its context, and gets its answer (served, or the error of the dial it runs in) once the request it runs in has ended at its bound; a `Stop` or `Shutdown` from a callback counts the share it leaves running, the caller's included, and one made from a callback of another server or client does not wait for that server's last share. Who notices: tests that expected `ErrReentrantRequest` from a `Dialer` with a context of its own, and code that reads `AbandonedCallbacks` right after a `Stop` from a handler (it counts the calling handler until it returns).
+- **`Close` waits for the client's lanes.** Before: `Close` never waited for `ClientConnectionMetrics`, the failure log or `ClientSessionCache.Put`. Now: it waits for what they have queued within its bound (twice `Config.Timeout` from its start, as before), and counts what still runs. Who notices: an observer or `Logger` that blocks during `Close`: `Close` takes up to its bound instead of returning at once.
+- **An abandoned request fails.** Before: a request counted in `AbandonedRequests` could still succeed. Now: it fails with `ErrClientNotOpen`. Who notices: nobody who does not race a response against `Close`'s drain bound.
+
+**Consumer assessment.** Every otfabric module that requires go-modbus was read at its default branch on 2026-12-05 and built, vetted and tested against this release through a local `replace` (not committed): go-modbus-identity (and `cmd/modbusid`), go-modbus-trace, go-sunspec, modbus-gateway, modbus-interop `own/go-modbus`, modbus-simulator, modbusctl, sunspec-explorer, sunspec-interop `own/go-sunspec` and sunspecctl, all at v1.31.0. None sets a `RetryPolicy`, `ExponentialBackoff` or `MaxAttempts` of go-modbus (modbus-gateway's `RetryPolicy` is its own API type), none sets `AllowClient`, `Authorizer`, `ConnectionAuthorizer` or a server `ConfigureTLS` (go-sunspec's `Serve` passes the caller's `ServerConfig` through and documents the hooks; their bound now applies to its callers), none implements `ClientConnectionMetrics`, none reads `AbandonedCallbacks`, and none makes a request from a `Dialer` or calls `Stop` from a callback. Timeouts: modbus-gateway 5 s, modbusctl at most 65.5 s (a `uint16` of milliseconds), sunspec-explorer at most 60 s (validated); sunspecctl's `--timeout` flag (default 10 s) is not bounded, so a value above 10 min now fails with a configuration error. No consumer needs a change; none is moved to v1.32.0 by this release.
+
+**Migration examples.**
+
+```go
+// A hook that needs longer than 5 s: give it its own bound (at most 1 min),
+// and read what was abandoned.
+srv, err := modbus.NewServer(&modbus.ServerConfig{
+	URL:               url,
+	Authorizer:        authz,
+	AuthorizerTimeout: 20 * time.Second,
+}, h)
+st := srv.DecisionStats().Authorizer
+log.Printf("authorizer: %d running, %d abandoned (%d in total), %d late", st.Running, st.Abandoned, st.AbandonedTotal, st.Late)
+
+// Endless retries are no longer the zero value: say how many.
+policy := modbus.NewExponentialBackoff(modbus.ExponentialBackoffConfig{MaxAttempts: 10, RetryOnTimeout: true})
+
+// An unknown outcome comes back to the caller, also with RetryOnTimeout.
+if err := client.WriteRegister(ctx, unit, addr, v); errors.Is(err, modbus.ErrOutcomeUnknown) {
+	// Read back before deciding; do not resend blindly.
+}
+```
+
+### Tests
+
+Each test below fails at v1.31.0 by its logic, unless it says it is a guard. They were run against v1.31.0 with inert stubs for the new identifiers (zero counts, the new constants); the output is kept with the PR. `TestDecisionTimeouts_Validated` sets the new options and has no port.
+
+- `bounds132_test.go`, under `testing/synctest` unless noted: `TestNoGoroutineIdentity` (no `internal/goid`, no `runtime.Stack`, `runtime.Callers` only in `internal/appframe`); `TestServerC4_StopOnAGoroutineTheHandlerWaitsFor` (the fallback when the caller is not recognised: `StopTimeout`, counted; a guard except for the total); `TestServerC4_StopOfAnotherServerFromACallback` (no wait for the other server's last share, counted); `TestAbandonedGaugesHaveTotals` (connections, dials, callbacks); `TestClientC6_ConnObserverLaneAcrossOpenAndClose` (one call at a time over three cycles, no goroutine per cycle, counted at `Close`); `TestClientC11_CloseCountsTheFailureLog`; `TestClientC4_CloseOfAnotherClientFromACallback`; `TestClientC8_DropsCountedWhileTheCallbackBlocks` (connection events and the failure log); `TestServerConfigureTLS_RandRefused`; `TestServerC1_DecisionHooksBoundedByTheLibrary` (`AllowClient`, `Authorizer`, `ConnectionAuthorizer`: refused at the bound, slot kept, running, abandoned, late and not-called counts); `TestClientC1_RetryDecisionBoundedByTheLibrary`; `TestClientC7_UnknownOutcomeIsNotRetried` (`WriteRegister(1)` then `WriteRegister(2)` with the first outcome unknown: not both nil); `TestIsRetryable_UnknownOutcome`; `TestExponentialBackoff_ZeroMaxAttemptsIsFinite`; `TestBudgets_Capped`; `TestDecisionTimeouts_Validated` (new options, no port).
+- `internal/session`: `TestEngine_DrainCountIsExact`; `internal/appframe`: `TestInside` and `TestCallNotInlined` (the trampoline is `//go:noinline`, checked in the source and with `-gcflags=all=-l`).
+- Guards of the new code paths, without a port: `TestDecisionHook_NotCalledAtTheLimit`, `TestDecisionHook_ReturnsAsTheBoundPasses`, `TestConnDecisions_PendingPerHook`, `TestGuardedRetry_ShouldRetry`, `TestClientC1_RetryDecisionExits` (a `ShouldRetry` that calls `runtime.Goexit` fails closed with `ErrCallbackExited`) and `TestRunGroup_NegativeCountPanics`; in `internal/session`, `TestEngine_UnknownOutcomeIsNotRetried`, `TestEngine_DeciderFailsClosed`, `TestOutcomeUnknown`, `TestIsRetryable_OutcomeUnknown`, `TestBuiltin`, `TestReporterLane` and `TestGate_StopWaitingCountsTheLast`.
+- Updated to the new contracts: `TestClientC2_RequestFromTransportCode` (was `…FailsAtOnce`), the `internal/session` reentrancy tests (`TestEngine_RequestFromTheRedial`, `TestEngine_AppTransport`, `TestEngine_AppTransportPoolFull`, `TestEngine_RequestFromAnAbandonedRedial`), `TestServerC4_StopBoundedWhileHandlerIgnoresTheStop` (the calling handler is counted until it returns), the back-off tests that relied on `MaxAttempts` 0, `TestRunGroup`, and the server tests that read a goroutine ID now do so in the test only (`testGoroutineID`).
+- The new concurrency tests were run 50 times at `-cpu 2` and `-cpu 4`.
+- [TESTING.md](TESTING.md#callback-isolation-matrix-c1c12) lists them in rows C1, C2, C4, C6, C7, C8 and C11.
+
+---
+
+## v1.31.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.30.0
+
+Minor release for otfabric/engineering policy 1.10 (CONC-R01, CONC-R02). The library now owns a bound wherever it waits for the application's code at a lifecycle edge, and no application code runs on a goroutine that holds the single connection's turn or a pool slot. `Client.Close` becomes an abort with a bounded graceful drain, `Server.Stop` and `Shutdown` are bounded by a new `ServerConfig.StopTimeout`, and a request abandoned while its write still ran reports that its outcome is unknown. Nothing changes on the wire. Three identifiers are added (`ErrOutcomeUnknown`, `ClientInfo.AbandonedRequests`, `ServerConfig.StopTimeout`); the behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md). Two statements of earlier release notes were wrong; they are corrected under "Corrections".
+
+- **Server stop.** Up to v1.30.0 `Stop`, and a `Shutdown` whose context did not end, waited without a bound for a handler or another callback that ignored the stop, also when called from another handler. They now wait at most `ServerConfig.StopTimeout` (default 10 s), then abandon what still runs, count it in `AbandonedCallbacks` and return an error matching `context.DeadlineExceeded`.
+- **Client close.** `Close` lets the requests in flight finish within `Config.Timeout`, then closes the connections under the ones still running, counts them in `ClientInfo.AbandonedRequests`, and gives the connections another `Config.Timeout` to close: it returns within twice `Config.Timeout`. Its reports to `ClientConnectionMetrics` and its `Logger` entries are made on goroutines of the library, so an observer or `Logger` that blocks no longer holds `Close`.
+- **Client turn.** The error methods of a `Config.Dialer` connection's errors, a `ClientSessionCache`'s `Put` on `tcp+tls`, the delivery of `ClientConnectionMetrics` events and the pool's dials no longer run on the goroutine of a request that holds the turn or a slot. `New` refuses a `ConfigureTLS` result that would make crypto/tls run the application's code while a request reads or writes.
+- **Uncertain outcome.** A request whose `Dialer` connection is abandoned while its `Write` still runs fails with an error matching `ErrOutcomeUnknown` and `ErrRequestTimedOut`: the write may still be delivered, after requests sent later.
+- The repository's policy pin is not moved by this release.
+
+### Added
+
+- `ErrOutcomeUnknown`: matched, together with `ErrRequestTimedOut`, by the error of a request abandoned while the write of its frame to a `Config.Dialer` connection still ran. Whether the device received the request is unknown, and the abandoned write may complete after later requests.
+- `ClientInfo.AbandonedRequests`: the requests still in flight when the drain of `Close` ended, whose connections `Close` closed under them, since `New`.
+- `ServerConfig.StopTimeout`: the bound of `Stop` and `Shutdown` (default 10 s; negative is a configuration error).
+
+### Changed
+
+- `Client.Close`: requests waiting for the connection, a slot or a retry fail at once with `ErrClientNotOpen`, and no new attempt starts; the requests in flight are waited for at most `Config.Timeout`; a request that ends then returns its own outcome (a failure also matches `ErrClientNotOpen`); the ones still running are abandoned when the connections are closed, fail with `ErrClientNotOpen`, and are counted. The connections' closes keep their bound of `Config.Timeout`, which now starts when the drain ends.
+- `Client.Close` reports the closes to `ClientConnectionMetrics`, and logs the failures of a `Dialer` connection's methods, on goroutines of the library: they can arrive after `Close` returned.
+- `ClientConnectionMetrics` events are delivered on a goroutine of the client's, one at a time, in the order they happened; at most 256 wait, the others are dropped, counted in `ClientInfo.EventsDropped` and the loss logged. No request and no `Close` waits for the delivery.
+- The `Error`, `Timeout`, `Is`, `As` and `Unwrap` methods of an error a `Dialer` connection returns are called on the connection's goroutine, within the bound of the method that returned it; the client matches the result against its own sentinels there, and `errors.Is` and `errors.As` reach the application's error once the request has let the connection go. One that panics fails its request with an error saying so; one that calls `runtime.Goexit` fails it with `ErrCallbackExited`.
+- `Open`, the pre-warm of `MinConns` connections and a dial of the pool run the dial on a goroutine of its own and wait for it at most `Config.DialTimeout`: the error then matches `ErrRequestTimedOut`, `os.ErrDeadlineExceeded` and `context.DeadlineExceeded` and is a `net.Error` whose `Timeout` is true. The dial goes on; a connection it returns later is closed. A pool request that stops waiting gives its slot back at once, and a waiting request no longer waits on such a dial.
+- A request waiting for the single connection's re-dial, or for a pool dial, stops waiting once `Close` begins.
+- The `MaxConns`+1 bound on abandoned `Config.Dialer` connections counts the connections in use and being dialled with the abandoned ones, so it holds for a pool.
+- `tcp+tls`: `New` returns a configuration error when the `ConfigureTLS` result sets `Renegotiation` other than `tls.RenegotiateNever`, sets `Rand`, or sets `Time` together with a `ClientSessionCache` (whose tickets are not disabled). A `ClientSessionCache` is kept, but its `Put` runs on a goroutine of the client's, in order; a ticket that arrives while 16 wait is dropped and counted in `ClientInfo.EventsDropped`; a `Put` that does not return normally is logged.
+- `Server.Stop` and `Server.Shutdown` wait at most `ServerConfig.StopTimeout`, whatever the context, also when called from a callback.
+- The client returns `ErrCallbackExited` also for a `Config.Dialer` that calls `runtime.Goexit` during a re-dial, `Open` or a dial of the pool, and for an error method of a `Dialer` connection's error that calls it.
+
+### Fixed
+
+- A `Config.Dialer` that called `runtime.Goexit` during the single connection's re-dial left that re-dial running for good: every later request that needed a connection waited for it until its context ended. The re-dial now ends with `ErrCallbackExited`, and the next request dials again.
+- An error method of a `Dialer` connection's error that panicked reached the caller of the request as a panic. It now fails the request with an error saying the method did not return normally.
+- With a pool, up to 2×`MaxConns` `Dialer` connections could be kept abandoned, not the `MaxConns`+1 v1.30.0 stated.
+
+### Breaking
+
+Behaviour changes in a minor, as the fix of a demonstrated defect (ADR-0021 of otfabric/engineering): `Stop` and `Close` could wait without a bound of the library for the application's code, application code still ran while a request held the turn or a slot, and a request abandoned mid-write was reported as a plain timeout. There is no option that restores the previous behaviour: `StopTimeout` takes any value but none that removes the bound. See [docs/upgrading.md](docs/upgrading.md).
+
+- Client: `Close` with requests in flight now waits for them up to `Config.Timeout` before closing their connections (up to twice `Config.Timeout` in all), and those requests can return their own outcome instead of `ErrClientNotOpen`. Up to v1.30.0 they failed at once.
+- Client: `ClientConnectionMetrics` events, and the closes of `Close`, are reported on a goroutine of the library, possibly after the request or `Close` that caused them returned; beyond 256 waiting they are dropped and counted.
+- Client: `New` refuses a `ConfigureTLS` result with `Renegotiation`, `Rand`, or `Time` with a `ClientSessionCache`; a `ClientSessionCache`'s `Put` runs on another goroutine and can drop tickets.
+- Client: `Open`, the `MinConns` pre-warm and pool dials return at `DialTimeout` when the `Dialer` does not honour its context; up to v1.30.0 they waited for it. Likewise `OpenContext` returns when its context ends, without waiting for the dial: its error then matches the context's error, and the dial's own error only when the dial had already returned.
+- Client: a request abandoned while its write ran also matches `ErrOutcomeUnknown`.
+- Server: `Stop`, and `Shutdown` with a context that ends later than `StopTimeout` or never, return an error matching `context.DeadlineExceeded` at `StopTimeout` when a callback ignores the stop; up to v1.30.0 they waited for it.
+
+**Consumer assessment.** Every otfabric repository whose `go.mod` requires go-modbus was read at its default branch on 2026-12-05: go-sunspec, sunspec-explorer and sunspecctl (v1.28.0), go-modbus-identity, go-modbus-trace, modbus-gateway, modbus-interop `own/go-modbus`, modbus-simulator, modbusctl and sunspec-interop `own/go-sunspec` (v1.25.0). `Client.Close`: sunspec-explorer waits for its running read before `Close` (`internal/engine/session.go`), modbus-gateway stops its scheduler before closing its device clients (`internal/app/app.go`), and the CLIs close after their requests returned, so none closes with a request in flight on its normal path; where one did, `Close` would take at most one `Config.Timeout` longer. None implements `ClientConnectionMetrics`, none sets `ConfigureTLS`, none sets `MinConns` or `MaxConns` on a client outside tests. modbusctl and sunspecctl set a `Dialer` (`internal/netdial`) that honours its context and its connections' deadlines, so their dials and writes are never abandoned; their checks of `ErrRequestTimedOut` still match. `Server.Stop`/`Shutdown`: go-sunspec (`Serve`, 5 s), sunspecctl (`serve`, 5 s) and modbus-simulator (10 s, checked with `errors.Is(err, context.DeadlineExceeded)`) pass contexts within the default `StopTimeout`, so their bound is unchanged; modbusctl, modbus-interop and sunspec-interop call `Stop` with handlers that return at once, so `Stop` returns nil as before. No consumer needs a change; none is moved to v1.31.0 by this release.
+
+**Migration examples.**
+
+```go
+// Close no longer cuts requests in flight short: cancel them first when
+// the shutdown must be immediate.
+cancel() // the context the requests run with
+_ = client.Close()
+if n := client.Info().AbandonedRequests; n > 0 {
+	log.Printf("%d requests were cut off by Close; their effect is unknown", n)
+}
+
+// A write that may have been applied late.
+if err := client.WriteRegister(ctx, unit, addr, v); errors.Is(err, modbus.ErrOutcomeUnknown) {
+	// Read back before deciding; do not resend blindly.
+}
+
+// A server whose handlers need longer than 10 s to stop.
+srv, _ := modbus.NewServer(&modbus.ServerConfig{URL: url, StopTimeout: 30 * time.Second}, h)
+if err := srv.Stop(); errors.Is(err, context.DeadlineExceeded) {
+	log.Printf("%d callbacks still running", srv.AbandonedCallbacks())
+}
+```
+
+### Corrections
+
+- v1.29.0 stated: "The client no longer runs the application's code while a request holds its connection, except the connection's own methods." That was not so. Up to v1.30.0 the methods of the errors a `Dialer` connection returned ran on the request's goroutine while it held the turn; on `tcp+tls` a `ClientSessionCache` of `ConfigureTLS` (and `Time`) ran inside the request's read, and with `Renegotiation` set every handshake callback did; a pool's `Dialer` ran on the request's goroutine while it held its slot, without a bound of the library; and a request could deliver other requests' `ClientConnectionMetrics` events. Since v1.31.0 none does.
+- v1.29.0 stated: "An observer that blocks delays its own request only." That was not so for `ClientConnectionMetrics`: the first goroutine that delivered its events also delivered the events other requests caused meanwhile, so an observer that blocked on one of those held an unrelated request. Since v1.31.0 the events are delivered on a goroutine of the client's.
+- v1.30.0 stated: "At most `MaxConns`+1 abandoned connections (2 for a single connection) are kept running." With a pool up to 2×`MaxConns` could be kept. Since v1.31.0 the bound holds.
+
+### Tests
+
+Each new test below fails at v1.30.0 (run against it with shims for the new identifiers; the output is kept with the PR), except `TestClientConfigureTLS_TimeWithoutSessionTickets`, a guard of what stays allowed, which passes there, and `TestClientSessionCache_PutOnALane`, which tests internals v1.30.0 does not have (see `tls_config_test.go` below):
+
+- `bounds131_test.go`, under `testing/synctest` unless noted: `TestServerC4_StopBoundedWhileHandlerIgnoresTheStop` (`Stop`, `Shutdown(context.Background())` and a `Stop` from another handler return at `StopTimeout` with `context.DeadlineExceeded`, the handler is counted in `AbandonedCallbacks` until it returns); `TestClientC11_CloseBoundedWhileObserverBlocks` (a `ClientConnectionMetrics` observer or a `Logger` that blocks on the events of `Close`); `TestClientC5_PoolDialerThatIgnoresItsContext` (both slots held by dials that ignore their context: the requests return at `DialTimeout` and a third gets a slot); `TestClientC1_ConnObserverHoldsOnlyItsOwnRequest`; `TestClientC1_ErrorMethodsRunWithoutTheTurn` (an error method that blocks, panics or calls `runtime.Goexit`: another request is served within the connection's bound); `TestClientC6_PoolAbandonedConnsAtMostMaxConnsPlusOne`; `TestClientC1_TLSSessionCacheRunsWithoutTheTurn` (real loopback TLS 1.3: a `Put` that blocks holds no request); `TestClientC10_RedialDialerThatExits`; `TestClientC6_OpenDialerThatIgnoresItsContext` (`Open` and the `MinConns` pre-warm).
+- `client_close_drain_test.go`: `TestClientC4_CloseLetsRequestsInFlightFinish` (single and pool: the requests in flight finish, the waiting one fails at once, nothing is abandoned) and `TestClientC4_CloseAbandonsRequestsPastItsBound` (a request whose connection ignores its deadline is abandoned at the bound, counted in `AbandonedRequests`, and fails with `ErrClientNotOpen`).
+- `client_outcome_unknown_test.go`: `TestClientC7_AbandonedWriteReportsUnknownOutcome` (a write abandoned mid-`Write` reports `ErrOutcomeUnknown`, and its value lands after a later write's) and `TestAppConn_CloseWhileWriting`.
+- `tls_config_test.go`: `TestClientConfigureTLS_Refused` (renegotiation, rand, time with a session cache); `TestClientConfigureTLS_TimeWithoutSessionTickets` and `TestClientSessionCache_PutOnALane` cover what is still allowed and the lane (bounded, dropped and counted, a panic logged).
+- Updated to the new contracts: `TestClientL4_CloseDuringWrite`, `TestE2E_Client_CloseDuringRequest` and `TestHostileClient_CloseWhileTrickled` (the drain), the server L10 tests (within `StopTimeout`), and in `internal/session` the tests that read a late dial's connection synchronously (`Open` and a pool request no longer wait for it). `TestClientL5_OpenContextDialErrorWhileCancelled` sees the context end only once the dial has returned; `TestClientL5_OpenContextCancelledWhileTheDialRuns` is new.
+- The goroutine diff of the server C11 tests (`newGoroutines`) leaves out the goroutines the runtime starts for itself, such as the one that runs `runtime.AddCleanup` cleanups (`TestRuntimeGoroutine`); `TestConnEvents_ConcurrentFailuresAndCloseRace` waits for the pool dials that `Close` stopped waiting for.
+- `internal/apperr` and `internal/lane` are new, each with full coverage.
+- [TESTING.md](TESTING.md#callback-isolation-matrix-c1c12) lists the tests in rows C1, C4, C5, C6, C7, C10 and C11; the C10 rationale is corrected (the turn and a pool slot are locks, not capacity reservations).
+
+---
+
+## v1.30.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.29.0
+
+Minor release for otfabric/engineering policy 1.10 (CONC-R01, CONC-R02). The server's `Logger` no longer runs on the goroutine that reads a connection's requests, and the client bounds the methods of a `Config.Dialer` connection itself instead of relying on the connection to honour its deadlines. Nothing changes on the wire. Two identifiers are added (`Server.EventsDropped`, `ClientInfo.AbandonedConns`); the behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+- **Server reader.** Up to v1.29.0 the goroutine that reads a connection's requests wrote its own `Logger` entries (each received frame at debug level, the warnings for a header it could not frame). A `Logger` that blocked on one of them stopped the reader: when the client then left, nothing noticed, and the context of the handler serving that connection was not cancelled until the `Logger` returned. Now the reader keeps its entries, at most 256, and the connection's goroutine writes them, in order, before the request they precede is served and when the connection ends. The reader runs no application code.
+- **Client `Dialer` connection.** Up to v1.29.0 a request ran the methods of a `Config.Dialer` connection on its own goroutine and waited for them: a connection that ignored its deadlines held the request, and the single connection's turn or the pool slot with it, until it returned. Now they run on goroutines of the connection's own, the request passes its deadline to `SetDeadline`, and it waits at most until that deadline plus 100 ms. A connection that has not returned by then is abandoned: the request fails with `ErrRequestTimedOut`, the connection's `Close` runs on a goroutine of its own, and the next request dials a new connection. At most `MaxConns`+1 abandoned connections (2 for a single connection) are kept running; beyond that a request that needs a new connection fails at once instead of dialling.
+- The repository's policy pin is not moved by this release.
+
+### Added
+
+- `Server.EventsDropped`: the log entries and reports the server dropped because the goroutine that delivers them was still in a callback: the accept loop's events beyond the 64 that wait (counted before, but not exposed), and a connection's reader entries beyond the 256 that wait for the connection's goroutine. Each loss of reader entries is logged at warning level.
+- `ClientInfo.AbandonedConns`: the `Config.Dialer` connections the client abandoned whose `Read`, `Write` or `Close` has not returned yet.
+
+### Changed
+
+- The `Logger` entries of a connection's reader are written on the connection's goroutine, in the order the reader made them, each before the request it was made for is dispatched; those left when the connection ends are written then. A server without a `Logger`, or with `NopLogger`, keeps nothing and makes no allocation more.
+- The methods of a `Config.Dialer` connection run on goroutines of the connection's own: one for `Read`, one for `Write`, one for the others (`SetDeadline`, `SetReadDeadline`, `SetWriteDeadline`, `LocalAddr`, `RemoteAddr`), started at the first call and ended when the connection is closed. A request made from any of them fails at once with `ErrReentrantRequest`, as from the request's goroutine before.
+- A `Config.Dialer` connection's `Read` or `Write` that has not returned 100 ms after the deadline its request set, or another method that has not returned within `Config.Timeout` plus 100 ms, abandons the connection, as above. `Close` of a connection while its `Read` or `Write` runs makes the request waiting for it stop at once; the connection's own `Close` is waited for within `Config.Timeout` plus 100 ms.
+
+### Fixed
+
+- A server `Logger` that called `runtime.Goexit` on an entry of the connection's reader (a received frame, a malformed header) ended the reader, and the connection was reported closed with `CloseReason(0)` and no error. The reader no longer runs the `Logger`: such a `Logger` now ends the connection's goroutine, and the connection is closed with `CloseCallbackExited` and `ErrCallbackExited`, as for every other callback of a connection.
+- A method of a `Config.Dialer` connection that called `runtime.Goexit` ended the goroutine of the request's caller. It now ends a goroutine of the connection's own: the method, and the request, fail with `ErrCallbackExited`, and the next request dials a new connection.
+
+### Breaking
+
+Behaviour changes in a minor, as the fix of a demonstrated defect (ADR-0021 of otfabric/engineering): a server `Logger` that blocked kept the handler's context alive after its client left, and a `Dialer` connection that ignored its deadlines held a request, and the connection's turn or slot, without bound. There is no option that restores the previous behaviour. See [docs/upgrading.md](docs/upgrading.md).
+
+- Server: the entries of a connection's reader are written later than before, on the connection's goroutine rather than as the frame arrives. Their order within the connection is unchanged. A `Logger` that relied on the reader's goroutine, or on an `RX` entry being written while the previous request's handler still ran, sees them after that handler has returned. Beyond 256 waiting entries of one connection, the rest are dropped and counted.
+- Client: the methods of a `Config.Dialer` connection run on goroutines of the library's, not on the goroutine that called the client. A connection that keeps per-goroutine state, or expects its methods on the caller's goroutine, sees other goroutines.
+- Client: a request on a `Config.Dialer` connection that does not honour its deadlines returns `ErrRequestTimedOut` at its deadline plus 100 ms; up to v1.29.0 it waited for the connection. The abandoned connection's method keeps its goroutine until it returns, and while `MaxConns`+1 such connections (2 for a single connection) remain, requests that need a new connection fail at once with `ErrRequestTimedOut`.
+- Client: a `Config.Dialer` connection method that calls `runtime.Goexit` returns `ErrCallbackExited` to the request instead of ending the caller's goroutine.
+
+**Consumer assessment.** Every otfabric repository whose `go.mod` requires go-modbus was read at its default branch on 2026-12-04. Server `Logger`: modbus-simulator sets `NopLogger` or a `StdLogger`, modbusctl (`internal/modbus/server.go`) a logger with `--debug`, sunspecctl (`serve`) a logger to stderr, modbus-interop `own/go-modbus` a `StdLogger`, sunspec-interop `own/go-sunspec` `NopLogger`; go-sunspec and the modbus-gateway test server set none. All of them write to a stream and return; none depends on the goroutine an entry is written on or on its timing relative to a handler, so the later writing of the reader's entries changes nothing they observe beyond their timestamps. `Config.Dialer`: modbusctl and sunspecctl (`internal/netdial`) set one for `--proxy` and `--source-addr`, which returns a `net.Dialer` connection or a SOCKS5 connection over one. Both honour their deadlines, so their requests end at the same deadline as before, and neither keeps per-goroutine state or calls the client from a connection method. No other consumer sets a `Dialer`. No consumer needs a change; none is moved to v1.30.0 by this release.
+
+**Migration examples.**
+
+```go
+// A Dialer connection that ignored its deadlines and relied on the caller's
+// context to end the request: the client now bounds it. Watch the abandoned
+// ones instead of counting goroutines:
+if n := client.Info().AbandonedConns; n > 0 {
+	log.Printf("%d proxy connections still stuck", n)
+}
+
+// A server Logger whose entries must not be lost under a slow sink: watch
+// the count, and make the sink fast (or asynchronous) rather than blocking.
+if n := srv.EventsDropped(); n > 0 {
+	log.Printf("modbus server dropped %d log entries", n)
+}
+```
+
+### Tests
+
+- `server_reader_log_test.go`, under `testing/synctest` on in-memory connections: `TestServerC1_LoggerThatBlocksDoesNotHoldTheReader` has the connection's `Logger` block on the `RX` entry of a request pipelined behind one whose handler waits for its context, then disconnects the client: the handler's context ends at once. It fails at v1.29.0 ("the handler's context did not end when the client left: the reader is held by the Logger"). `TestServerC10_LoggerThatExitsOnARequestEntry` calls `runtime.Goexit` from the `Logger` on an `RX` entry: the connection is closed with `CloseCallbackExited` and `ErrCallbackExited`. It fails at v1.29.0, which reported `CloseReason(0)` with no error. `TestServerReaderLog_WrittenBeforeTheRequestIsDispatched`, `_WrittenWhenTheConnectionEnds` and `TestServerEventsDropped` cover the order, the entries left at the end and the drop count.
+- `client_dialer_conn_test.go`, under `testing/synctest`: `TestClientC1_DialerConnThatIgnoresDeadlines` (a `Dialer` connection that ignores its deadlines and its `Close`: the request fails with `ErrRequestTimedOut` within `Config.Timeout` plus 100 ms, and the next request dials), `TestClientC6_DialerConnsThatIgnoreDeadlinesStayBounded` (six requests on such connections dial twice and then fail at once; `AbandonedConns` and the goroutines left stay at that bound; the client serves again once they return) and `TestClientC10_DialerConnThatExits` (a `Read` that calls `runtime.Goexit`: `ErrCallbackExited`, then a new dial) fail at v1.29.0 ("the request has not returned after 10s"). `TestAppConn_CloseWhileReading`, `_DeadlineMovedWhileReading`, `_OtherMethodsThatDoNotReturn`, `_ConcurrentSetDeadlineThatDoesNotReturn` and `_MethodsThatExit` cover `Close` during a `Read`, a deadline moved while a `Read` waits, a `SetDeadline` or `Close` that does not return (also two at once), and `Write`, `SetDeadline` and `Close` that call `runtime.Goexit`. `internal/session` covers `Gate.HoldGoroutine`, and `internal/transport` the reader's own logger (`TCP.ReadLogger`).
+- `internal/deferred` covers `Discard` and a delivery whose event does not return (the events not yet delivered are kept); `internal/logging` covers `IsNop`.
+- [TESTING.md](TESTING.md#callback-isolation-matrix-c1c12) lists the new tests in rows C1, C5, C6, C7, C10 and C11.
+
+---
+
+## v1.29.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.28.0
+
+Minor release for otfabric/engineering policy 1.10 (CONC-R01, CONC-R02), findings MB-3, MB-4 and MB-7 of the go-modbus review. The client no longer runs the application's code while a request holds its connection, except the connection's own methods. A server `Shutdown` whose context ended leaves only the application's callbacks that ignored the stop, and counts them. Nothing changes on the wire. Four identifiers are added (`ErrReentrantRequest`, `ClientInfo.EventsDropped`, `ClientInfo.AbandonedDial`, `Server.AbandonedCallbacks`); the behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+- **Closed:** MB-3. A request of a single-connection client holds the connection's turn while it dials and exchanges, and a request of a pool holds its slot; every other request of the client waits for them. Up to v1.28.0 the client's observers, its `Logger`, its `RetryPolicy` (with the retry delay) and the re-dial of the single connection (`Config.Dialer`, the TLS handshake and its callbacks) ran while the turn or slot was held: one that blocked held every request of the client until their contexts ended, and a request made from one waited for the connection its caller held.
+- **Closed:** MB-4. A `Server.Shutdown` whose context ended before the server's goroutines did started a goroutine that waited for them on its behalf and stayed while a callback ignored the stop, and the reader of a connection whose request queue was full stayed blocked handing over a request until the connection's callback returned. Now no goroutine of the library is left beside the abandoned callbacks, which `Server.AbandonedCallbacks` counts until they return.
+- **Closed:** MB-7. [TESTING.md](TESTING.md#callback-isolation-matrix-c1c12) has rows C1 to C12 of the engineering concurrency matrix for the client and the server, each with its tests or the reason it does not apply (C9: no persistence; C10: no lock is held while the application's code runs, its `runtime.Goexit` tests kept). [OBSERVABILITY.md](OBSERVABILITY.md#when-the-server-calls-your-code-since-v1290) states, for each server callback, the goroutine it runs on, whether calls overlap, its context, what it may call, what happens when capacity is exhausted, what `Shutdown` waits for and abandons, and how abandoned execution is counted across restarts. The client's are in the section before it.
+- The repository's policy pin is not moved by this release.
+
+### Added
+
+- `ErrReentrantRequest`: the error of a request made on a client from the client's own transport code while the client waits for that code: from `Config.Dialer` with the context it was given (or one derived from it), from `GetClientCertificate` with its `CertificateRequestInfo.Context()`, on the goroutine of a re-dial, or from a method of a `Dialer` connection on the request's goroutine. It is returned at once; nothing is sent.
+- `ClientInfo.EventsDropped`: the events requests neither logged nor reported because one request made more than 256 of them while it held its connection (see "Changed"). Each such loss is also logged at warning level.
+- `ClientInfo.AbandonedDial`: a re-dial of the single connection runs that no request waits for any more.
+- `Server.AbandonedCallbacks`: how many of the application's server callbacks a `Shutdown` stopped waiting for because its context ended are still running: one per connection (its `RequestHandler`, `ServerMetrics`, `Authorizer`, `AllowClient`, `Logger` entries, …) and one for the goroutine that delivers the accept loop's events. Each is taken off when it returns, also after the server was started again.
+
+### Changed
+
+- `AttemptMetrics.OnAttempt` and `OnRetryDial`, `ResponseAnomalyMetrics.OnResponseAnomaly`, `ClientConnectionMetrics.OnClientConnection`, `TLSHandshakeMetrics.OnTLSHandshake` for a dial during a request, and the `Logger` entries a request makes while it holds its connection are kept by the request, in order, and delivered on its goroutine once it has let the connection go, before the method returns. A request keeps at most 256 between two deliveries (it makes a few dozen per attempt at most: the skipped frames of an attempt are capped at 10); the others are dropped and counted. An observer that blocks delays its own request only; one that makes a request on the same client gets it served.
+- `ClientConnectionMetrics` events are delivered one at a time, in the order they happened across the client, so that the end of a connection is never reported before its dial: while one goroutine delivers them, the events that others cause meanwhile are delivered by it, after its own.
+- `RetryPolicy.ShouldRetry` and the delay it returns run without the turn: the single connection is held for one attempt at a time.
+- The re-dial of the single connection runs on a goroutine of its own. The request that needs it waits for it within its context and `Config.DialTimeout` (on the serial lines, within its context), then fails with `ErrRequestTimedOut` (matching `os.ErrDeadlineExceeded`) if the dial has not ended. A dial that no request waits for goes on as the client's one re-dial: at most one runs per client, also across `Close` and a new `Open`, and the requests that need a connection meanwhile wait for it within their own bounds and use the connection it brings. `Close` cancels the dial's context (cause `ErrClientNotOpen`) and does not wait for it; a connection it brings after `Close` is closed and reported closed. The reports of a dial the request stopped waiting for are delivered on the dial's goroutine once it has returned.
+- A `Dialer` connection the client drops after a failure is closed once the request has released the turn. A method of a `Dialer` connection that does not return normally is logged once the request has released its connection.
+- A client with no observers, no `Logger` and no `RetryPolicy` makes no allocation more per request than v1.28.0 (25 over loopback TCP with or without a `Dialer`, 27 for a pool).
+- `Server.Shutdown` waits for the server's goroutines without a goroutine of its own: when its context ends first, nothing of the library waits for the callbacks still running. The goroutine that reads a connection's requests ends when the server stops or the connection is closed, also while it waits for room in the connection's request queue (a request it read then is not dispatched, as before, since nothing more is dispatched once the connection's context ended).
+
+### Breaking
+
+Behaviour changes in a minor, as the fix of a demonstrated defect (ADR-0021 of otfabric/engineering): an observer or a dial that blocks held every request of the client. There is no option that restores the previous behaviour. See [docs/upgrading.md](docs/upgrading.md).
+
+- The observers, the `Logger` and the `RetryPolicy` of a client run after the attempt they report, without the connection held: on a single-connection client another request can run between two attempts of a retried request, and between an attempt and its `OnAttempt`. Up to v1.28.0 a retried request kept the connection across its attempts and delays.
+- The reports of a re-dial that its request stopped waiting for (`OnRetryDial`, `ClientConnectionMetrics`, `TLSHandshakeMetrics`, the `Logger`), and `ClientConnectionMetrics` events that another goroutine is delivering meanwhile, can arrive after the request that caused them has returned. Code that reads them right after a request must wait for them.
+- A request that waits for a re-dial returns at `Config.DialTimeout` even if the `Dialer` does not honour its context; up to v1.28.0 it waited for the `Dialer` to return. `Close` no longer waits for a re-dial in progress.
+- A request made from the client's own `Dialer` (with its context, or on its goroutine), from a method of its connection, or from `GetClientCertificate` with its context, fails at once with `ErrReentrantRequest`; up to v1.28.0 it waited until its context ended.
+
+The server change is not breaking: what a stopped server dispatches, reports and answers is unchanged; only the goroutines left after a `Shutdown` whose context ended differ.
+
+**Consumer assessment.** Every otfabric repository whose `go.mod` requires go-modbus was read at its default branch on 2026-12-04: go-sunspec (v1.28.0), sunspec-explorer (v1.28.0), sunspecctl (v1.28.0), go-modbus-identity and its `cmd/modbusid` (v1.25.0), go-modbus-trace (v1.25.0, tests only), modbus-gateway (v1.25.0), modbus-interop `own/go-modbus` (v1.25.0), modbus-simulator (v1.25.0), modbusctl (v1.25.0) and sunspec-interop `own/go-sunspec` (v1.25.0); mbtracectl and modbus-trace-explorer use it only through go-modbus-trace, and go-modbus-capture not at all. None sets a `RetryPolicy`, `ConfigureTLS` or `MaxConns` outside tests, none implements `AttemptMetrics`, `ResponseAnomalyMetrics`, `ClientConnectionMetrics` or `TLSHandshakeMetrics`, and none makes a request from a callback. sunspec-explorer sets a `ClientMetrics` with only the base methods, which run as before. modbusctl sets a `Logger` with `--debug`, whose client entries are now written once the request has released its connection, and a `Dialer` for `--proxy` and `--source-addr` that honours its context, does not call the client and returns plain connections: nothing it can observe changes. The re-dial tests of go-sunspec, modbus-simulator and sunspec-explorer dial locally at once; their leak checks wait 5 to 10 s, longer than any dial timeout they set. For the server change, modbus-gateway, modbus-simulator and modbus-interop run a `Server`; none reads the goroutines left after a `Shutdown` whose context ended, and the new method is an addition. No consumer needs a change; none is moved to v1.29.0 by this release.
+
+**Migration examples.**
+
+```go
+// An observer that made requests through a goroutine of its own to avoid
+// the deadlock can call the client directly:
+func (m *metrics) OnRetryDial(attempt int, d time.Duration, err error) {
+	if err != nil {
+		_, _ = m.client.ReadHoldingRegisters(m.ctx, 1, 0, 1) // served since v1.29.0
+	}
+}
+
+// A test that read the reports of a re-dial right after the request that
+// gave up on it waits for them:
+for client.Info().AbandonedDial {
+	time.Sleep(time.Millisecond)
+}
+
+// A sequence that must not be interleaved with other requests on a shared
+// client (it relied on a retried request keeping the connection) takes a
+// lock of the application's:
+seq.Lock()
+_, err := client.WriteRegister(ctx, unit, addr, v)
+seq.Unlock()
+
+// A Dialer that called the client it dials for: use another client.
+probe, _ := modbus.New(modbus.Config{URL: url})
+```
+
+### Tests
+
+- Under `testing/synctest` on in-memory connections (`client_isolation_test.go`, rows C1, C2, C3, C5, C6, C8, C10, C11 and C12 of the engineering concurrency matrix): with `OnAttempt`, `OnResponseAnomaly`, the `Logger`, `OnRetryDial`, `ClientConnectionMetrics` or `ShouldRetry` blocked, another request on the same single connection is served at once, and the blocked one completes with its outcome once the callback returns (C1); a request waiting for its retry delay does not hold the connection (C1); a re-dial whose `Dialer` does not return is waited for until `DialTimeout`, not longer, and later requests join it rather than dial again (C1, C6); `Close` during such a re-dial returns at once, the request waiting for it returns `ErrClientNotOpen`, the client opened again waits for that dial rather than start a second one, and the dial's late connection is closed and reported closed, never used (C11, C7); a request from `OnAttempt` is served (C2); a request from the `Dialer` (with its context, or on its goroutine) or from a connection's `Write` fails at once (C2); an observer that makes a request of another function code and calls `Info` and `LastObservedTransactionID`: every call returns (C3); with both slots of a pool held by requests whose observers make requests, the nested requests are served (C5). At v1.28.0 every one of these tests fails: the other request waits for the turn until its context ends, the Dialer's request waits for the turn its caller holds, the observers of a full pool wait for the slots their requests hold. The order of a request's reports (C8), an observer that calls `runtime.Goexit` (C10) and the allocations of a request without callbacks (C12) pass at v1.28.0 too and guard the change.
+- `client_reentrant_test.go` covers `ErrReentrantRequest` from the `Dialer` of a single connection and of a pool, `ClientInfo.AbandonedDial` and `ClientInfo.EventsDropped`; `internal/session/isolation_test.go` covers the engine (the turn released by a transport that calls `runtime.Goexit`, `DialBound`, `Close` during a re-dial, a failed re-dial another request joined, the order of the connection events); `internal/deferred` and `internal/transport/record_test.go` cover the recording.
+- Adjusted to the behaviour change: `TestClientDialerConn_OtherMethodsThatDoNotReturnNormally` reads the failure log after the request; `TestStressCloseDuringRetryBackoff` waits for the abandoned re-dial to end before counting dials; four session tests (`TestConnEvents_PoolExhaustion`, `TestConnEvents_DialAfterClose`, `TestConnEvents_CancelledDial`, `TestEngine_CloseInterrupts`) count the dials made rather than the dial events while requests are in flight, or wait for the reports of a re-dial the request stopped waiting for.
+- Row C11 of the server, strict reading, under `testing/synctest` on in-memory connections (`server_shutdown_abandoned_test.go`): after a `Shutdown` whose context ended, with a handler that ignores the stop on a connection whose client pipelined more requests than the connection queues, the handler's goroutine is the only one left beside those that ran before the server started (`TestServerC11_ShutdownLeavesOnlyTheAbandonedHandler`); the same for an `OnConnectionRejected` that ignores the stop (`TestServerC11_ShutdownLeavesOnlyTheAbandonedObserver`); once they return, nothing is left. Both fail at v1.28.0: the goroutine `Shutdown` started (`Server.Shutdown.func1`, in `sync.WaitGroup.Wait`) and, for the handler, the connection's reader (`serveConn.func4`, handing over a request) are left. `server_abandoned_callbacks_test.go` covers `AbandonedCallbacks` (counted across a restart, taken off as each callback returns) and the count the server keeps. The L10 tests that showed a `Stop` from a callback waiting by the stack of the goroutine `Shutdown` started now find the wait in `Server.Shutdown` itself.
+- Server rows C1, C3, C5, C6 and C7 under `testing/synctest` on in-memory connections (`server_callback_matrix_test.go`): a `RequestHandler`, `OnConnectionOpened`, `OnRequest`, `Authorizer`, `OnResponse` or `ServerPDUTap` that blocks leaves another connection served at once, and its own is answered once it returns (C1); a handler that calls `Addr`, `MetricsExtensions`, `AbandonedCallbacks` and `CloseConnection` of another connection gets their results (C3); with every `MaxClients` slot held by a blocked handler a new connection is refused at once and reported, and a slot given back is taken (C5); four `Shutdown`s that give up, with restarts, leave at most `MaxClients` abandoned handlers, counted, and no other goroutine, and their slots come back once they return (C6, C11); the answer of a handler that returns after a `Shutdown` that gave up on it is not written, its outcome is reported and its connection reported closed with `CloseServerStopped` (C7). With the calls of `AbandonedCallbacks` taken out, which v1.28.0 lacks, the C1, C3, C5 and C7 tests pass at v1.28.0 too: they record the server's existing execution model. The C6 test fails there: each `Shutdown` that gave up left a goroutine of its own waiting (`Server.Shutdown.func1`), one more per abandoned handler's `Shutdown`.
+- `TestServerGoexit_ConnectionAuthorizer` read `ServerConnectionMetrics` as soon as `ConnectionMetrics.OnConnectionRejected` had been called, while the server reports the two one after the other on the connection's goroutine: with a 50 ms delay in the test's `OnServerConnection` it fails every time. It now waits for both.
+
+---
+
+## v1.28.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.27.0
+
+Minor release. Each source (an IPv4 address or an IPv6 /64) gets a share of the server's admission: at most max(1, MaxClients/8) of its connections run `AllowClient` or the TLS handshake at once, and when every slot is taken one source can no longer keep another below its share from being admitted. Nothing changes on the wire. Two identifiers are added (`ServerConfig.MaxPendingPerHost`, `UnlimitedPendingPerHost`) and one `RejectReason` value (`RejectAdmissionEvicted`); the behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+- **Closed:** GHSA-9552-vg26-g32x. With v1.27.0 a peer could no longer stop the accept loop, but one source could still hold every slot with connections in admission (an `AllowClient` that blocks for it; on `tcp+tls`, bare connections that never handshake) and keep the clients of other sources out. Such a source now runs its share of admissions; its other connections wait in their slots and are replaced by connections from sources below their share. Refusals and replacements are logged and reported off the accept loop, at most 64 waiting and the rest counted, as since v1.27.0.
+- **Closed:** GHSA-842x-6v6x-m38p. v1.26.0 bounded the goroutines of replaced handshakes whose callbacks or signer still run at `MaxClients`, but one source could fill that bound and stop the replacement of handshakes for every source. A replaced handshake now counts toward its source's share until its callback returns: one source holds at most its share of those places, and replacing a waiting connection, which ran no callback, does not take one.
+
+### Added
+
+- `ServerConfig.MaxPendingPerHost`: the share of one source in admission. Zero (the default) is max(1, MaxClients/8): 1 with the default `MaxClients` of 10, 2 with 16.
+- `UnlimitedPendingPerHost`: as `MaxPendingPerHost`, no source has a share, as up to v1.27.0.
+- `RejectAdmissionEvicted` (`"admission evicted"`): a `tcp` connection waiting for its turn with `AllowClient`, closed to make room for a connection from a source below its share. On `tcp+tls` such a connection is reported as `RejectTLSHandshakeEvicted`.
+
+### Changed
+
+- A source's connections beyond its share in admission wait for their turn in their slot, without running application code, before `AllowClient` and the TLS handshake; `TLSHandshakeTimeout` runs from their turn. A burst from one source on a server with free slots is admitted whole, its handshakes or `AllowClient` calls running a share at a time.
+- When every slot is taken, a connection from a source below its share replaces the newest waiting connection of the source that holds the most above its share. The newest is chosen because a waiting connection never ran the application's code, so replacing it ends at once and leaves no goroutine counted; the oldest of that source is next in turn. When no source is above its share, `tcp+tls` replaces the oldest handshake as before, and `tcp` refuses with `RejectMaxClients`.
+- A replaced connection now also has its socket deadline set to the present before it is closed and its context cancelled, so that an I/O call of its admission returns at once.
+
+### Breaking
+
+Behaviour changes in a minor, as a security fix with an option that restores the previous behaviour (`MaxPendingPerHost: modbus.UnlimitedPendingPerHost`). See [docs/upgrading.md](docs/upgrading.md).
+
+- With every slot taken, a connection whose source already holds its share in admission (its replaced handshakes whose callbacks still run included) is refused at accept (`RejectPerHostLimit`). Up to v1.27.0, on `tcp+tls`, it replaced the oldest handshake.
+- With every slot taken on a `tcp` server with `AllowClient`, a connection from a source below its share now replaces a waiting connection of a source above its share (`RejectAdmissionEvicted`), where up to v1.27.0 the newcomer was refused (`RejectMaxClients`). Code that switches over `RejectReason` sees a new value.
+- An explicit `MaxClientsPerHost` counts IPv6 clients by /64, not by address, and an IPv4-mapped IPv6 address as its IPv4 address: clients in one /64 share it.
+- A `tcp+tls` connection replaced while it waited for its turn never began its handshake: `TLSHandshakeMetrics.OnTLSHandshake` is not called for it, only `RejectTLSHandshakeEvicted` is reported.
+
+### Tests
+
+- Under `testing/synctest` on in-memory connections with given remote addresses (`server_source_share_test.go`). One source floods a `tcp` server whose `AllowClient` blocks for it, while the `Logger` blocks on every warning: it runs 2 `AllowClient` calls with `MaxClients` 16, its connections beyond the slots are refused for its share, and five connections of another source are each admitted by replacing a waiting one and served. On `tcp+tls` with `MaxClients` 8, after eight sources stall in `GetCertificate` and eight more replace them, so that 8 replaced handshakes still run, a flooding source runs one `AllowClient` and another source's four connections, opened one after the other, are admitted and served. Eight sources at their share deny a ninth (`RejectMaxClients`) and their further connections are refused for their share; with an explicit `MaxPendingPerHost` of 4, four sources deny a fifth; sources that opened one connection above their share end at their share under contention; a source whose replaced handshake still runs `GetCertificate` is refused for its share; IPv6 addresses of one /64 and an IPv4-mapped address share a source, with the default share and an explicit `MaxClientsPerHost`. At v1.27.0 each of these tests fails. A burst from one source on a server with free slots is admitted whole (`tcp`, `tcp` with an `AllowClient` that takes a while, concurrent `tcp+tls` handshakes) and `UnlimitedPendingPerHost` restores the v1.27.0 behaviour; these pass at v1.27.0 too. `TestSourceOf` checks the source of IPv4, IPv4-mapped, IPv6 (with zone) and non-IP addresses.
+- The admission tests whose in-memory connections all come from one source, and three eviction tests on 127.0.0.1 (`TestServerConnectionMetrics_Rejected`, `TestServerConnectionMetrics_TLSHandshakeEvicted`, `TestStressSlowLorisTLSHandshake`), set `UnlimitedPendingPerHost`: they test the v1.27.0 mechanisms with one source.
+
+---
+
+## v1.27.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.26.0
+
+Minor release for otfabric/engineering policy 1.8 (CONC-R01, CONC-R02), finding MB-1 of the go-modbus review (`audit/reviews/policy-1.8/go-modbus.md`). The server's accept loop runs no application code any more. Nothing changes on the wire, and no exported identifier is added, removed or changed; the behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+- **Closed:** MB-1 (GHSA-9552-vg26-g32x). v1.26.0 moved the accept loop's `Logger` calls off it; this release moves the rest: `ServerConfig.AllowClient`, `ConnectionMetrics.OnConnectionRejected`, `ServerConnectionMetrics` for a refused connection, `AcceptErrorMetrics.OnAcceptError`, and the error entry written when one of them does not return normally.
+- **Open:** MB-3, MB-4, MB-7. The repository's policy pin stays at 1.7: this release claims no policy 1.8 compliance.
+
+### Fixed
+
+- `ServerConfig.AllowClient` ran on the accept loop, before the connection was counted: one call that blocked held every new connection, and the established ones went on alone. It now runs on the connection's own goroutine, before anything is read from it, after the connection took its `MaxClients` slot and its `MaxClientsPerHost` count. A call that blocks holds that slot only: the other connections are admitted and served, and when every slot is held by such calls a new connection is refused at once (`RejectMaxClients`) without asking `AllowClient`. On `tcp+tls` a connection `AllowClient` is still asked about counts as one still handshaking: a newer connection may replace it (`RejectTLSHandshakeEvicted`), after which it stays counted until `AllowClient` returns, within the bound v1.26.0 set for replaced handshakes.
+- `ConnectionMetrics.OnConnectionRejected` and `ServerConnectionMetrics` for a connection the accept loop refused (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`), and `AcceptErrorMetrics.OnAcceptError`, ran on the accept loop, once for every refused connection or failed `Accept`: one that blocked held every new connection. They are now delivered by the goroutine that writes the accept loop's log entries since v1.26.0, in order, each event's log entry first, then `OnConnectionRejected`, then `ServerConnectionMetrics`. The accept loop hands an event over without waiting. While the application is slow at most 64 events wait; the others are dropped and counted, and their number is logged at warning level after the events that were kept.
+- A `Shutdown` whose context ended while such a callback ran returned at its context, but the callback that ran on the accept loop then still delivered the rest of its event (`ServerConnectionMetrics` after `OnConnectionRejected`). Once a `Shutdown` has returned because its context ended, no event of the accept loop is delivered any more: the events still waiting are dropped and counted, and a callback that is still running finishes alone. A connection whose `AllowClient` was abandoned that way is closed without being served or reported once it returns, and its slot is counted until then, also by the server started again.
+- A connection accepted while the server was stopping was logged as refused for `MaxClients`, although it was not refused nor reported. It is no longer logged.
+
+### Breaking
+
+Behaviour changes in a minor, as a fix of an unbounded wait on a shared worker (otfabric/engineering `audit/policy-1.8-gap-assessment.md`, "Release treatment"). See [docs/upgrading.md](docs/upgrading.md).
+
+- `ServerConfig.AllowClient` runs on the connection's goroutine, after the connection took its `MaxClients` slot and `MaxClientsPerHost` count, not on the accept loop before. A connection `AllowClient` refuses holds a slot until it returns; up to v1.26.0 it took none. When every slot is taken, a new connection is refused with `RejectMaxClients` (or `RejectPerHostLimit`) without asking `AllowClient`; up to v1.26.0 `AllowClient` was asked first and a connection it refused was reported `RejectNotAllowed`. `AllowClient` calls for different connections may now run concurrently.
+- A connection that is closed while `AllowClient` is asked about it (the server stopped, replaced on `tcp+tls`) is not served and, whatever `AllowClient` answers, not reported `RejectNotAllowed`. A refusal by `AllowClient` is logged and reported on the connection's goroutine. An `AllowClient` that calls `runtime.Goexit` ends that goroutine, not the accept loop's.
+- `OnConnectionRejected` and `ServerConnectionMetrics` for the accept loop's refusals, and `OnAcceptError`, run after the next `Accept` may have begun, on the goroutine that delivers the accept loop's events, not on the accept loop. While they are slow, at most 64 events wait; the others are neither logged nor reported, only counted, and the log line that counts them reads "N events of the accept loop (refused connections, failed accepts) were neither logged nor reported while the application was busy" (in v1.26.0, "N log entries of the accept loop were dropped while the logger was busy"). A `Stop` or `Shutdown` called from one of them runs on that goroutine: it does not wait for itself, and the events still waiting are not delivered.
+- After a `Shutdown` that returned because its context ended, the events of the accept loop still waiting are dropped, not delivered.
+
+### Tests
+
+- Under `testing/synctest` on in-memory connections (`server_admission_test.go`, rows C1, C5 and C11 of the engineering concurrency matrix): an `AllowClient`, an `OnConnectionRejected` and an `OnAcceptError` that block do not stop the next connection from being admitted and served (C1); with both slots held by a blocked `AllowClient`, a third connection is refused at once, reported as `RejectMaxClients` and `AllowClient` is not asked about it (C5); with 200 refusals behind a blocked `OnConnectionRejected`, 64 reports wait, 135 are dropped and counted, and once it returns the 65 are delivered to both observers (C5); a `Shutdown` with a 1 s context while `AllowClient` blocks returns `context.DeadlineExceeded` at exactly 1 s, the server started again refuses a connection for the slot the abandoned call holds, and once it returns its connection is closed unanswered, never reported opened, and the slot is taken by a new connection (C11); a `Shutdown` with a 1 s context while `OnConnectionRejected` blocks returns at 1 s and, once the observer returns, no callback follows and the queued event is counted as dropped (C11). At v1.26.0 every one of these tests fails: the accept loop waits in the callback. A `Stop` from the `Logger` for a refusal's warning returns and the refusal is not reported after it (`TestServerAdmission_StopFromRefusalWarning`).
+- Adjusted to the behaviour change: `TestAcceptErrorMetrics` waits for the run's goroutines before it reads the reports, and `TestAcceptErrorMetrics_StopFromHook` runs under `testing/synctest` and shows the accept loop ending during the wait that follows the failure, at once.
+
+---
+
+## v1.26.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.25.0
+
+Minor release for otfabric/engineering policy 1.8 (CONC-R01, CONC-R02), findings of the go-modbus review (`audit/reviews/policy-1.8/go-modbus.md`). The changes prepared as v1.25.1, v1.25.2, v1.26.0 and v1.27.0 were never tagged; they ship together in this release. Nothing changes on the wire for a peer that reads, and no exported identifier is added, removed or changed; behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+- **Closed:** MB-6 (`Server.Shutdown` closed the client sockets one after another under the server's lock, unbounded by its context); MB-5 (a `Close` from the `Close` of a `Config.Dialer` connection deadlocked); MB-2 (GHSA-842x-6v6x-m38p; the server's TLS handshake ran with a context that never ended, and a connection replaced during its handshake stopped being counted).
+- **Mitigated:** MB-1 (GHSA-9552-vg26-g32x), its logging part: the accept loop no longer waits for the `Logger`. `ServerConfig.AllowClient`, `ConnectionMetrics.OnConnectionRejected`, `ServerConnectionMetrics` for a refused connection and `AcceptErrorMetrics.OnAcceptError` still run on the accept loop, as does the error entry written when one of them does not return normally.
+- **Open:** MB-3, MB-4, MB-7. The repository's policy pin stays at 1.7: this release claims no policy 1.8 compliance.
+
+### Fixed
+
+- `Shutdown(ctx)` closed the client sockets one after another while holding the server's lock. The close of a `tcp+tls` connection first sends `close_notify`, which `crypto/tls` bounds with a 5 s write deadline and which a peer that does not read holds for all of it: with n such peers, `Shutdown` returned up to n × 5 s after its context had ended, against its documentation ("If ctx expires before all handlers finish, Shutdown returns ctx.Err()"), and the accept loop, `CloseConnection` and the connections' own goroutines waited for the lock meanwhile. The sockets are now copied under the lock and closed after it is released, each TLS connection on a goroutine of its own, so that n such peers cost one bound. When the context ends first, `Shutdown` closes the sockets under the TLS connections whose `close_notify` has not been sent, which ends those closes at once, counts them, and returns `ctx.Err()`. `Stop` still waits for every close; it now takes at most one `close_notify` bound for all peers together.
+- A `Close` called from the `Close` of a `Config.Dialer` connection, which the documentation does not forbid, never returned, and neither did the `Close` that closed that connection: the nested call waited for the outer one, which waited for the connection's `Close`. The connections are now closed on a goroutine of the library, and every `Close` waits for them at most `Config.Timeout`: both calls return.
+- The server ran the TLS handshake with `Handshake()`, so the context that `GetCertificate` receives (`tls.ClientHelloInfo.Context()`) never ended. It now runs `HandshakeContext` with the connection's context bounded by `TLSHandshakeTimeout`: it ends when the connection is replaced to make room for a newer one (cause matching `ErrConnectionEnded`), when the server stops (`ErrServerStopped`), when `CloseConnection` closes it, and at the timeout. A handshake that ends at `TLSHandshakeTimeout` is still reported with an error matching `os.ErrDeadlineExceeded`. A connection that `CloseConnection` closed before its handshake began does not begin it: no TLS callback runs for it, and `OnTLSHandshake` reports it failed with `ErrConnectionClosed` (up to v1.25.0 the handshake ran on the closed socket and failed). API.md said a replaced handshake was cut short; for a callback that does not return, it now is as far as the callback allows.
+- A `tcp+tls` connection replaced while its handshake was still in a TLS callback or in the signer of `TLSServerCert` was no longer counted, so such handshakes were not bounded by `MaxClients`. Such a connection now stays counted, apart from the `MaxClients` slots, until its goroutine ends; at most `MaxClients` of them at once, beyond which a new connection is refused (`RejectMaxClients`) instead of replacing one. The account is kept on the `Server`, across `Shutdown` and `Start`. A handshake that ends when its socket is closed (the usual case) is uncounted at once, as before.
+- The accept loop called the `Logger` for every connection it refused or replaced (`MaxClients`, `MaxClientsPerHost`, `AllowClient`, a TLS handshake replaced) and for every failed `Accept`. A `Logger` call that waited held every new connection meanwhile. These entries are now formatted on the accept loop and handed over without waiting; one goroutine of the server, started when there is an entry and ended when there is none, writes them in order.
+
+### Changed
+
+- A peer whose connection a `Shutdown` closes after its context ended sees the connection end without `close_notify`. That includes a `Shutdown` called from a handler with the context it received, which is already done (API.md § 3.2): the closes are then not waited on. Up to v1.25.0 such a `Shutdown` sent `close_notify` to every peer first, waiting up to 5 s for each one that did not read.
+
+### Breaking
+
+Behaviour changes in a minor, as fixes of deadlocks and of unbounded waits (otfabric/engineering `audit/policy-1.8-gap-assessment.md`, "Release treatment"). See [docs/upgrading.md](docs/upgrading.md).
+
+- `Client.Close` no longer always returns only once the connections are closed. When they are still closing after `Config.Timeout` (a `Dialer` connection whose `Close` blocks, or a TLS peer that does not read its `close_notify`), `Close` returns an error matching `os.ErrDeadlineExceeded`, the close goes on on a goroutine of the library and is counted, and the connections it closes are reported to `ClientConnectionMetrics` from that goroutine when it ends, possibly after a new `Open`. Up to v1.25.0 `Close` waited without a bound and returned the connections' close error.
+- A `Close` called while another one is closing returns nil when that close ends or at the same deadline, whichever is first; up to v1.25.0 it returned only once the connections were closed.
+- The entries of the accept loop reach the `Logger` on a goroutine of the server, not on the accept loop, and after the connection was refused rather than before. While the `Logger` is busy, at most 64 of them wait; the others are dropped, and their number is logged at warning level ("N log entries of the accept loop were dropped while the logger was busy") after the entries that were kept. Up to v1.25.0 every entry was written, on the accept loop, before the next connection was accepted.
+- `Stop` and `Shutdown` wait for the goroutine that writes these entries as for the server's other goroutines, so the entries handed over before them are written before they return. A `Stop` or `Shutdown` called from the `Logger` for such an entry runs on that goroutine, not on the accept loop: it waits for the accept loop and does not wait for itself, and the entries still waiting are not written.
+
+### Tests
+
+- On in-memory connections under `testing/synctest`, with a `tcp+tls` server and TLS peers that do not read after their handshake (L15): `Shutdown` with a 1 s context and four peers returns `context.DeadlineExceeded` at exactly 1 s, does not hold the server's lock while the closes wait, counts four abandoned closes, and leaves no goroutine of the server running (`TestServerL15_ShutdownWithTLSPeersThatDoNotRead`; at v1.25.0 the accept loop blocks on the server's lock while `Shutdown` waits in `close_notify`); `Stop` with four such peers returns after one 5 s bound (`TestServerL15_StopClosesTLSPeersConcurrently`); peers that read receive `close_notify` and nothing is abandoned (`TestServerShutdown_TLSPeersReceiveCloseNotify`).
+- Under `testing/synctest` with in-memory `Dialer` connections: a connection `Close` that calls `Client.Close` (C4, L10): both calls return at `Config.Timeout`, the client is closed and opens again; a connection `Close` that blocks (C1, C11): `Close` returns `os.ErrDeadlineExceeded` at `Config.Timeout` and counts one abandoned close, a concurrent `Close` returns nil at the same instant, `Open` dials a new connection meanwhile, and the close is reported once it ends. At v1.25.0 both tests deadlock.
+- Under `testing/synctest`, with a `GetCertificate` and a `VerifyConnection` that block: the handshake's context ends on replacement, stop and timeout (C1); with `MaxClients` 2 and ten connections, four callbacks run, two connections are replaced and six refused, and once the callbacks return the account is empty (C5); a `Shutdown` whose context ends while callbacks run returns at its end, and a server started again still counts them (C6, C11). At v1.25.0 these tests fail. A connection replaced, or closed by `CloseConnection`, before its handshake began runs no TLS callback and is reported failed with its cause (`TestServerTLSHandshake_ReplacedBeforeContext`; `TestHandlerContextCause_ClosedBeforeContext`, rewritten: it asked the `ConnectionAuthorizer` of a connection whose handshake ran on an open in-memory socket).
+- Under `testing/synctest`, with a `Logger` that waits until released (C1, C5): while it waits on the entry of a refused connection, a connection that finds a free slot is served; with 200 refusals while it waits, 64 entries are kept, 135 dropped and counted, and once it returns the kept entries are logged in order and then the count, and its goroutine ends; a `Logger` call that ends its goroutine (`runtime.Goexit`) loses only its own entry, and a new goroutine writes the others. At v1.25.0 these tests stop: the accept loop waits in the `Logger`.
+
+### Documentation
+
+- API.md § 3.2 (how `Shutdown` closes the sockets), ARCHITECTURE.md (what `Server.lock` is held for), TESTING.md (L15).
+- API.md § 2.2 (`Close` is bounded), the delivery of `ClientConnectionMetrics`; `Client.Close`; TESTING.md (L10); docs/upgrading.md (new).
+- API.md (`MaxClients`, `RejectMaxClients`, `OnTLSHandshake`), `ServerConfig.MaxClients`, `RejectMaxClients`, TESTING.md (L5).
+- API.md (Logger, § 3.2), the `Logger` interface, TESTING.md (L11), docs/upgrading.md.
+
+---
+
+## v1.25.0
+
+**Date:** 2026-11-30
+**Previous release:** v1.24.1
+
+Gives a request handler what the server's own reports and decision points already have: the request's `ConnectionID` and `RequestSeq`, so that a fact a layer above records about a request (go-sunspec's `ServerEvent`, an audit record) joins the server's reports of it by key; and the reason its context was cancelled, so that a handler can end a decision of its own on the server's stop or `CloseConnection` only, as `ServerConfig.Authorizer` does. Both follow from the policy 1.7 review of go-sunspec (otfabric/engineering `audit/reviews/policy-1.7/go-sunspec.md`, OBS-R02 and SEC-R02). Nothing changes on the wire, and nothing changes for an application that does not use them.
+
+### Added
+
+- `ConnectionID` and `RequestSeq` on every request struct a handler method receives: `CoilsRequest`, `DiscreteInputsRequest`, `HoldingRegistersRequest`, `InputRegistersRequest`, `MaskWriteRequest`, `ReadWriteRegistersRequest`, `ExceptionStatusRequest`, `CommEventCounterRequest`, `CommEventLogRequest`, `DiagnosticsRequest`, `ReportServerIDRequest`, `ReadFileRecordsRequest`, `WriteFileRecordsRequest`, `FIFOQueueRequest`, `DeviceIdentificationRequest`. They are the values of the same request's `AuthorizationRequest`, `AuthorizationDecisionEvent.Request`, `ServerPDUExchange` and `ProtocolViolation`. The structs stay comparable where they were.
+- A cause on the context of handler methods, `ServerConfig.Authorizer` and `ServerConfig.ConnectionAuthorizer` (`context.Cause`): `ErrServerStopped` (new) when `Shutdown` or `Stop` cancelled it, `ErrConnectionClosed` when `Server.CloseConnection` did, and an error matching `ErrConnectionEnded` (new) for any other end of the connection (the client left, a read or write failed or timed out, a malformed request or `ErrProtocolError` closed it, a callback called `runtime.Goexit`), wrapping the error that ended it where there is one (`io.EOF`, `ErrCallbackExited`). The cause is the first event.
+- `DecisionEnded(ctx) error`: `ErrServerStopped` or `ErrConnectionClosed` once the server stopped or the connection was closed, nil otherwise, also after the client left. It reports the state when called, so a handler that decides something itself refuses a decision that returns after a stop, also when its client had left before (a cause keeps the first event). It does not allocate.
+
+### Fixed
+
+- A connection closed by `CloseConnection` before its goroutine had made its context now starts with that context cancelled (cause `ErrConnectionClosed`), as `CloseConnection` documents ("the connection's context is cancelled ... at once"). Up to v1.24.1 the context of such a connection was not cancelled; its socket was closed and nothing of it was served, so no handler saw the difference.
+
+`ctx.Err()` is `context.Canceled` in every case, as before. The close reasons and their errors reported to `ConnectionCloseMetrics` and `ServerConnectionMetrics` are unchanged. Without the new fields read, the request path allocates what it did in v1.24.1 (`TestServeRequest_AllocationBudgetUnset`: FC03 5, FC06 6, FC16 6 with go1.27.4).
+
+### Tests
+
+- Every request struct carries the connection's ID and the request's sequence number, all fifteen through the dispatch path; over `tcp` and `tcp+tls` the pair a handler sees equals the one of the `Authorizer`'s decision and of the PDU exchange of the same request.
+- The cause and `DecisionEnded` over `tcp` and `tcp+tls`: a stop, a `CloseConnection`, a client that left, and a client that left before the server stopped (cause `ErrConnectionEnded`, `DecisionEnded` `ErrServerStopped`); the authorizers' context on a stop and on a `CloseConnection`; a connection the `ConnectionAuthorizer` refused; the server closing after `ErrProtocolError` and after a handler's `runtime.Goexit`; a response that cannot be written after the handler closed its own connection; a connection closed before its context existed. Go-modbus has no RTU or ASCII server: handlers run on `tcp` and `tcp+tls` only.
+
+### Documentation
+
+- API.md § 3.3 (why the context ended, request identity), § 3.4 to 3.7; ERRORS.md (`ErrServerStopped`, `ErrConnectionEnded`); OBSERVABILITY.md (a handler's facts joined by key); SECURITY.md (a decision in a handler); LIMITATIONS.md (a cause is the first event); docs/FEATURE-STATUS.md at v1.25.0.
+
+---
+
 ## v1.24.1
+
+**Date:** 2026-11-30
+**Previous release:** v1.24.0
+
+Builds the bundled `modbus-cli` on v1.24.0 and moves the release workflow to otfabric/.github v3.9.0. The library is unchanged from v1.24.0.
+
+### Changed
+
+- The bundled `modbus-cli` is built on go-modbus v1.24.0 (was v1.23.0). `modbus-cli` is a client: the fixes of v1.24.0 are in the server (decision points, connection close after a callback's `runtime.Goexit`, `CloseConnection`), and the client additions (`Config.ConfigureTLS`, `ClientInfo.MetricsExtensions`) are not exposed by the tool, so its flags, output and exit codes are unchanged.
+- The Release workflow uses `go-package-release.yml` and `go-binary-release.yml` of otfabric/.github v3.9.0 (was v3.8.0), which refuses release notes marked as a draft.
+
+---
+
+## v1.24.0
+
+**Date:** 2026-11-29
+**Previous release:** v1.23.1
+
+Closes what the policy 1.7 review of v1.23.1 found in the server's decision points and observations (SEC-R02, OBS-R02 of otfabric/engineering): a callback that ends its goroutine now releases its connection, a decision that comes back after the server stopped no longer grants, an application can end what a connection authorizer granted, add to the TLS configuration within what MBAPS requires, and learn which optional metrics interfaces were found. Nothing changes on the wire. The behaviour changes are listed under Breaking: each is a fix where the old behaviour granted after a stop or contradicted the documentation. Without the new settings the request path allocates what it did in v1.23.1.
+
+### Added
+
+- `Server.CloseConnection(ConnectionID) bool`: closes one served connection, the way an application ends what `ServerConfig.ConnectionAuthorizer` granted (for a certificate that was revoked or expired while the connection was open) or a client it no longer serves. A request still being decided is refused; the requests read but not dispatched are not handled. Reported as the new `CloseByApplication` with `ErrConnectionClosed`. False for an ID the server does not serve.
+- `ServerConfig.ConfigureTLS` and `Config.ConfigureTLS` (also `TransportConfig.ConfigureTLS`), of the new `TLSConfigurer` interface with the adapter `TLSConfigurerFunc`: asked once, by `NewServer` or `New`, to add to the `tls.Config` the library builds for `tcp+tls` (suites, curves, `GetCertificate` or `GetClientCertificate` for rotation, `VerifyPeerCertificate`, `VerifyConnection`, a higher minimum version, another `ServerName` for the client). A result that removes what MBAPS requires is a configuration error: on the server a `ClientAuth` other than `RequireAndVerifyClientCert`, nil `ClientCAs`, `GetConfigForClient`, no certificate; on the client `InsecureSkipVerify`, nil `RootCAs`, an empty `ServerName`, no certificate; on both a version below TLS 1.2. So is the hook's own error, and setting it on another scheme. A hook can restrict whom the library trusts, never widen it.
+- `Server.MetricsExtensions()` (`ServerMetricsExtensions`) and `ClientInfo.MetricsExtensions` (`ClientMetricsExtensions`): which optional extensions of `ServerConfig.Metrics` and `Config.Metrics` the library found by type assertion, one field per interface. A wrapper that does not forward them hides them; this is how to see it at run time.
+- `CloseByApplication` (`"closed by application"`) and `CloseCallbackExited` (`"callback exited"`).
+- `ErrDecisionEnded`, `ErrCallbackExited`, `ErrConnectionClosed`.
+
+### Fixed
+
+- A callback that called `runtime.Goexit` on a connection's goroutine (a handler method, an authorizer, a method of `Metrics`, `PDUTap`, the `Logger`) left the socket open and held the connection's `MaxClients` and `MaxClientsPerHost` slots until `Stop`; the request got no answer and no decision was reported, although `AuthorizationDecisionEvent.Failed` was documented for it. The connection is now closed and its slots released: the decision is reported `Failed` with `ErrCallbackExited`, the request in progress goes to `ServerMetrics.OnError` with it, and the close is reported as `CloseCallbackExited`. A `ConnectionAuthorizer` that exits refuses the connection (`RejectNotAuthorized`). An `AllowClient` that exits ended the accept loop without a word, so that the server accepted nobody more; the loop is restarted and the connection refused (`RejectNotAllowed`).
+- After such a Goexit `OnConnectionClosed` and `ServerConnectionMetrics` reported Closed while the socket was still open, and `OnConnectionCloseReason` reported `CloseReason(0)` with a nil error, against "after the socket is closed" and "never nil". The socket is closed first and the reason is `CloseCallbackExited` with `ErrCallbackExited`.
+- `ServerMetrics.OnRequest` was documented as called "immediately before the handler is invoked". It is called for every request read, before it is checked, authorized or handled, refused requests included, as the interface comment says; the method comment now says so, and that the duration of `OnResponse` and `OnError` runs from there.
+
+### Breaking
+
+Behaviour changes in a minor, as security fixes: each decision granted after the event that should have ended it (otfabric/engineering standards/api-design.md, ADR-0010). No exported identifier is removed or changed and no method is added to an existing interface.
+
+- A `ServerConfig.Authorizer` decision that allows (returns nil) after `Stop` or `Shutdown`, or after `CloseConnection` of its connection, refuses: the request is not handled and not answered, and the decision is reported with `ErrDecisionEnded`. Up to v1.23.1 it was handled. An authorizer that itself calls `Stop` or `Shutdown` and then allows is refused too; up to v1.23.1 its request was handled. A client that disconnects does not end a decision: a request already read from it is still served, as before.
+- A `ServerConfig.ConnectionAuthorizer` that allows after `Stop`, `Shutdown` or `CloseConnection` refuses the connection (`RejectNotAuthorized`, `ErrDecisionEnded` in `ServerConnectionEvent.Err`). Up to v1.23.1 a connection whose authorizer returned after a `Stop` from elsewhere was served.
+- Requests already read from a connection but not yet dispatched when the server stops, or when the connection is closed with `CloseConnection`, are not dispatched. Up to v1.23.1 the next one was handled before the stop was noticed.
+
+No option restores the old behaviour: it would not be safe, since each case served a request or a connection after the operator ended the server or the application ended the connection. An application that wants a request served returns its decision before it stops the server.
+
+### Tests
+
+- `runtime.Goexit` in a handler, the request authorizer, `ServerMetrics.OnRequest`, `OnConnectionOpened`, `AllowClient` and the connection authorizer, each with `MaxClients: 1`: the connection is closed, nothing reaches a handler, the close is reported once with a defined reason and the next client is served.
+- Late decisions of both authorizers, queued requests after `Stop` and after `CloseConnection`, `CloseConnection` itself, a blocking `ConnectionAuthorizer` holding its slot and per-host count without being evicted, an `AllowClient` that allows after a shutdown.
+- A refuse-all `Authorizer` over all 256 function codes, all 65536 FC08 sub-functions and all 256 FC43 MEI types: no request reaches a handler.
+- `TestServeRequest_AllocationBudgetUnset`: allocations of the request path with nothing configured, pinned at the counts of v1.23.1 (FC03 5, FC06 6, FC16 6 with go1.27.4).
+- `ConfigureTLS` on server and client: every refusal, and that the configuration the hook returns is the one each handshake uses.
+- The accept loop after a Goexit in `AllowClient` when `AllowClient` called `Shutdown` first, when the report of the refusal calls `Shutdown`, and when a `Stop` began while `AllowClient` ran; a connection closed with `CloseConnection` after its handshake and before it is served is not served.
+- The benchmark's no-op security observer implements the interfaces its comment names, asserted at compile time.
+
+### Documentation
+
+- For each decision point (`AllowClient`, `ConnectionAuthorizer`, `Authorizer`): what the peer holds while it runs, its context and what cancels it, which events end a pending decision, that it is supplemental to the library's checks, what it grants and how the grant ends, what a Goexit does. That changing an `AuthorizationRequest` changes nothing and that write values are not in it, and that `NewServer` copies `ServerConfig` (API.md, SECURITY.md, LIMITATIONS.md).
+- OBSERVABILITY.md: a wrapper of `Metrics` must implement and forward every optional extension, with compile-time assertions in `examples/security_hooks`, `examples/server_metrics` and `examples/client_metrics`; the new close reasons; what each report says after a Goexit.
+- LIMITATIONS.md: revocation is the application's (`ConfigureTLS` with `VerifyConnection`, `CloseConnection`), a connection is authorized once, a decision has no deadline of the library's.
+- docs/FEATURE-STATUS.md at v1.24.0.
+
+### Changed
+
+- `.otfabric/policy.yaml` pins otfabric/engineering policy 1.7, and the Docs workflow runs otfabric-policy v1.7.0 (superseding otfabric/go-modbus#91).
+
+---
+
+## Fork v1.24.1
 
 **Date:** 2026-11-23
 **Previous release:** v1.24.0
@@ -21,7 +611,7 @@ Brings in upstream v1.23.1: the interop reference images move to otfabric/modbus
 
 ---
 
-## v1.24.0
+## Fork v1.24.0
 
 **Date:** 2026-11-23
 **Previous release:** v1.23.0

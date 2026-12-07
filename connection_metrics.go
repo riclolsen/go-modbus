@@ -57,8 +57,13 @@ func (id ConnectionID) String() string { return strconv.FormatUint(uint64(id), 1
 // Shutdown or Stop called from a callback of a connection (this one
 // included) ends that connection's callbacks: nothing more is reported for it.
 //
-// OnServerConnection runs on the accept loop (Rejected) or on the
-// connection's goroutine, with no lock held, and must not block. One that
+// OnServerConnection runs on the connection's goroutine, with no lock held,
+// except for a connection refused as soon as it was accepted
+// (RejectMaxClients, RejectPerHostLimit, RejectTLSHandshakeEvicted,
+// RejectAdmissionEvicted): that
+// Rejected is delivered by the goroutine of the server that reports the
+// refusals of its accept loop, in order, after OnConnectionRejected (see
+// ConnectionMetrics). It should return quickly. One that
 // does not return normally is logged at error level with the stack, and the
 // server goes on as if it had returned. It may call Stop or Shutdown (see
 // RequestHandler).
@@ -72,8 +77,9 @@ type ServerConnectionEventKind uint8
 
 const (
 	// ServerConnectionRejected is a connection the server closed as soon as
-	// it was accepted, or (RejectTLSHandshakeEvicted) during its TLS
-	// handshake. RejectReason says why.
+	// it was accepted, during its TLS handshake (RejectTLSHandshakeEvicted),
+	// or while it waited for AllowClient (RejectAdmissionEvicted).
+	// RejectReason says why.
 	ServerConnectionRejected ServerConnectionEventKind = iota + 1
 	// ServerConnectionOpened is a connection the server starts serving.
 	ServerConnectionOpened
@@ -153,15 +159,29 @@ type ServerConnectionEvent struct {
 // pool does not dial for a given connection (any waiting request may take the
 // freed slot, or none). Correlate by time and Target if you need to.
 //
-// OnClientConnection runs synchronously, on the goroutine of the Open, request
-// or Close that caused the event, with none of the client's locks held. It
-// must be non-blocking and must not make requests on the same client; it may
-// call Close. The connections a Close closes are reported once that Close has
-// closed them all and no longer counts as closing: a Close called from
-// OnClientConnection then returns at once, and one called concurrently may
-// return before they are reported. One that does not return normally is
-// logged at error level with the stack, and the client goes on as if it had
-// returned.
+// The events are delivered in the order they happened, one at a time, with
+// none of the client's locks held and never while a request holds its
+// connection (the turn of the single connection, or its pool slot), on one
+// goroutine of the client's: the same across Open and Close, so that an
+// observer that blocks is never called again before it returns (since
+// v1.32.0; from v1.31.0 each Open started a goroutine of its own). No request
+// waits for the delivery. Up to v1.28.0 OnClientConnection ran while the
+// request held its connection; from v1.29.0 to v1.30.0 the request that
+// caused an event delivered it.
+//
+// OnClientConnection may call any method of the client, Close included, and
+// should return at once: while it runs, the events of other requests wait
+// for it (at most 256; the others are dropped and counted in
+// ClientInfo.EventsDropped as they are dropped). The connections a Close
+// closes are reported once that Close has closed them all and no longer
+// counts as closing: a Close called from OnClientConnection then returns at
+// once. Close waits for the events to be delivered until its bound (twice
+// Config.Timeout from its start, see Client.Close); an observer still running
+// then is counted in ClientInfo.AbandonedDeliveries until it returns, and in
+// AbandonedDeliveriesTotal (since v1.32.0). A Close called from a callback of
+// the library does not wait for the delivery, and counts it the same way when
+// it is not done. One that does not return normally is logged at error level
+// with the stack, and the client goes on as if it had returned.
 type ClientConnectionMetrics interface {
 	OnClientConnection(ev ClientConnectionEvent)
 }
