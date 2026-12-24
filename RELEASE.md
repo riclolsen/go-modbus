@@ -8,6 +8,10 @@ Merges upstream v1.35.1 and the engineering policy 1.11 update into the fork; th
 - Upstream's `rtuovertcp://` and `asciiovertcp://` servers report connection security events as `tcp` does, with the scheme as the event's `Transport`. `udp://`, `rtuoverudp://` and `ascii://` have no connections: a `ServerConfig.Security` there is a `*ConfigurationError` on field `Security`, as upstream refuses the other connection settings; `rtu://` ignores it.
 - Security event dispatcher shutdown detects sink callbacks by their stack frame. A close called from a dispatcher callback starts the drain and returns without waiting, including calls across dispatchers. An owned dispatcher gets up to five seconds to drain within the server shutdown deadline. A slow sink can continue draining after the server returns.
 
+### Fixed
+
+- A pooled request whose response arrived while `Close` drained could return `ErrClientNotOpen` although `Close` had waited for it and counted nothing abandoned (`ClientInfo.AbandonedRequests` 0). When the last two requests in flight finished at the same moment, `Close` went on and closed the client before the later one returned, and it took that for a close before its end. A request that finishes while `Close` drains now returns its response. One whose `AttemptMetrics` or deferred callbacks close the client after it ended still fails with `ErrClientNotOpen`, as before. The same race is in upstream v1.35.1 (`internal/session` `Engine.Execute`); seen in CI as a failure of `TestClientC4_CloseLetsRequestsInFlightFinish/pool`.
+
 ---
 
 ## v1.35.1
