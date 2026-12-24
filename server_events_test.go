@@ -143,6 +143,27 @@ func TestServerEvents_NoRequest(t *testing.T) {
 	}
 }
 
+// The servers of RTU and ASCII frames over TCP report their connections as
+// tcp does, under their own transport name.
+func TestServerEvents_TunnelledFramings(t *testing.T) {
+	for _, scheme := range []string{"rtuovertcp", "asciiovertcp"} {
+		t.Run(scheme, func(t *testing.T) {
+			c := &evCollector{}
+			ms, conn := startCallbackServer(t, holdingOne(), chain(eventsOn(c), func(conf *ServerConfig) {
+				conf.URL = scheme + "://127.0.0.1:0"
+			}))
+			t.Cleanup(func() { _ = ms.Stop() })
+			_ = conn.Close()
+			closed := c.wait(t, secevent.KindConnClosed)
+			acc := c.wait(t, secevent.KindConnAccepted)
+			c.wait(t, secevent.KindConnNoRequest)
+			if acc.ConnID == 0 || acc.ConnID != closed.ConnID || acc.Transport != scheme || acc.Peer.Network != "tcp" {
+				t.Errorf("accepted %+v, closed %+v", acc, closed)
+			}
+		})
+	}
+}
+
 // AllowClient refusing a connection is reported after its accept, with the
 // same connection id, and nothing is reported as served.
 func TestServerEvents_Refused(t *testing.T) {
