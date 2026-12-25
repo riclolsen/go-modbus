@@ -1,11 +1,187 @@
 # go-modbus Releases
 
-## v1.34.0
+## v1.36.0
 
-Merges upstream v1.33.0 and the subsequent engineering policy 1.10 update into the fork. The upstream changes since v1.23.1 are listed below. See [docs/upgrading.md](docs/upgrading.md) for changes to callback timeouts, admission and shutdown.
+Merges upstream v1.35.1 and the engineering policy 1.11 update into the fork; the upstream releases v1.34.0 to v1.35.1 are listed below. It carries the fork's earlier merge of upstream v1.33.0 and policy 1.10 (untagged; its notes were under the heading v1.34.0, a number upstream has since released). See [docs/upgrading.md](docs/upgrading.md) for changes to callback timeouts, admission and shutdown, and to the `rtu://` server.
 
 - The fork retains `ServerConfig.Security`, `Server.SecurityStats`, and the `secevent` package. Connection events now follow upstream admission, eviction, and bounded shutdown.
+- Upstream's `rtuovertcp://` and `asciiovertcp://` servers report connection security events as `tcp` does, with the scheme as the event's `Transport`. `udp://`, `rtuoverudp://` and `ascii://` have no connections: a `ServerConfig.Security` there is a `*ConfigurationError` on field `Security`, as upstream refuses the other connection settings; `rtu://` ignores it.
 - Security event dispatcher shutdown detects sink callbacks by their stack frame. A close called from a dispatcher callback starts the drain and returns without waiting, including calls across dispatchers. An owned dispatcher gets up to five seconds to drain within the server shutdown deadline. A slow sink can continue draining after the server returns.
+
+### Fixed
+
+- A pooled request whose response arrived while `Close` drained could return `ErrClientNotOpen` although `Close` had waited for it and counted nothing abandoned (`ClientInfo.AbandonedRequests` 0). When the last two requests in flight finished at the same moment, `Close` went on and closed the client before the later one returned, and it took that for a close before its end. A request that finishes while `Close` drains now returns its response. One whose `AttemptMetrics` or deferred callbacks close the client after it ended still fails with `ErrClientNotOpen`, as before. The same race is in upstream v1.35.1 (`internal/session` `Engine.Execute`); seen in CI as a failure of `TestClientC4_CloseLetsRequestsInFlightFinish/pool`.
+
+---
+
+## v1.35.1
+
+**Date:** 2026-12-12
+**Previous release:** v1.35.0
+
+Patch release of the `modbus-cli` binaries: the nested module `cmd/modbus-cli` is built on go-modbus v1.35.0. The library is unchanged.
+
+### Changed
+
+- `modbus-cli` is built on go-modbus v1.35.0 (was v1.34.0) (RELEASE.md, v1.34.1..v1.35.0). v1.35.0 changes only the server, and the CLI is a client: its client is unchanged from v1.34.x, so the CLI behaves as before.
+
+---
+
+## v1.35.0
+
+**Date:** 2026-12-12
+**Previous release:** v1.34.1
+
+Minor release: the server serves every framing the client has (#109). Beside `tcp`, `tcp+tls` and `rtu`, `NewServer` takes `udp://` (one Modbus/TCP request per datagram), `ascii://` (one slave on a serial line), `rtuovertcp://` and `asciiovertcp://` (RTU and ASCII frames on accepted TCP connections) and `rtuoverudp://` (one RTU frame per datagram). `ServerConfig.UnitIDs` makes a server on a serial framing answer only its own slave addresses. The handler, `Authorizer`, metrics, `PDUTap` and the lifecycle are the same on each. No specification defines MBAP over UDP or RTU or ASCII frames over TCP or UDP: those servers read what this library's client writes. The new server framings are tested against this library's client only, not against an independent stack. Nothing changes on the wire of the client or of the `tcp` and `tcp+tls` servers. The `rtu://` server changes in ways listed under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+### Added
+
+- `udp://` server: each datagram is one request, answered to its source. A datagram larger than the largest request (also one the system fails to read for its size, as Windows does), shorter than a header, whose MBAP length is not the rest of the datagram or whose protocol ID is not 0 is dropped and counted, never answered. One goroutine reads the socket and runs no application code; 16 workers serve the requests, with 16 more waiting, beyond which a request is dropped and counted. The source address of a datagram is not authenticated, so the server admits no source and keeps no per-source state; the connection, TLS and serial settings and `UnitIDs` are configuration errors. `Timeout` (default 1 s) is the deadline of each answer. A UDP server can amplify traffic to a forged source, up to about 32 times on `udp` and 64 times on `rtuoverudp` (Report Server ID), and an `Authorizer` decision on `ClientAddr` can refuse sources but never grant them: SECURITY.md says how to deploy it.
+- `rtuoverudp://` server: the same, with one RTU frame per datagram (a bad CRC drops it), `UnitIDs`, and no answer to a broadcast (unit id 0), this library's choice, as gateways do.
+- `rtuovertcp://` server: RTU frames on each accepted connection, with the defaults, limits and admission of `tcp`. A request ends at the length its function code and byte count give; a Return Query Data request (FC08 sub-function 00 00, any N x 2 bytes, Modbus Application Protocol V1.1b3 section 6.8.1), a reserved or vendor FC08 sub-function or a function code the server does not frame ends at the first length, up to 256 bytes, at which the CRC matches. A frame whose CRC does not match closes the connection (`CloseMalformedFrame`, and `ProtocolViolationMetrics` with the unit id and function code), as a stream has no silence to resynchronise on. Broadcasts are served and not answered.
+- `asciiovertcp://` server: ASCII frames (`:` … CR LF, MODBUS over Serial Line V1.02 section 2.5.2.1) on each accepted connection, with the defaults, limits and admission of `tcp`; `FrameTimeout` runs from each `:`. A frame with a bad LRC, malformed or too long is dropped and counted, and the connection kept. Broadcasts are not answered.
+- `ascii://` server: one slave on a serial line, with the serial settings of `rtu` and the client's ASCII defaults (7 data bits, 2 stop bits without parity, 1 with); `Timeout` (default 1 s) is the inter-character timeout; `UnitIDs` is required. Frames it cannot use are dropped and counted; broadcasts are not answered (section 2.1). The end of frame is always LF: Change ASCII Input Delimiter (FC08 00 03) is not honoured.
+- `ServerConfig.UnitIDs`, `UnitIDSet`, `NewUnitIDSet`, `MustUnitIDSet`: the slave addresses (1 to 247, each once; section 2.2) a server on `rtu`, `ascii`, `rtuovertcp`, `rtuoverudp` or `asciiovertcp` is. A frame for another unit is dropped before it is served (no answer, no handler, no report) and counted in `FramesDropped`. Required on `ascii`; without it `rtu` and the tunnels serve every unit; refused on `tcp`, `tcp+tls` and `udp`. A set, not a slice, so that `ServerConfig` stays comparable with `==`.
+- `Server.FramesDropped`: the frames a server dropped without answering them and without closing a connection (bad CRC or LRC, malformed, too long or cut short frames on `rtu`, `ascii` and `asciiovertcp`; malformed or oversized datagrams and requests beyond the queue on `udp` and `rtuoverudp`; frames for another unit).
+- API.md § 3.1.1 "Server transports": the framing, settings, units, broadcast rule and handling of bad frames of each scheme. The schemes new in this release refuse every setting that does not apply to them; `tcp` and `rtu` ignore them, as before.
+
+### Changed
+
+- `ProtocolViolationMetrics`, `ServerPDUTap`, `ConnectionCloseMetrics` (`CloseMalformedFrame`), `ConnectionID` and the `ServerConfig` field docs describe each scheme; the doc of `ServerConfig.Parity` now says what the `rtu` server does: no parity by default (the doc said even; `ParityNone` is the zero value, and the behaviour is unchanged).
+
+### Breaking
+
+Behaviour changes of the `rtu://` server (relative to v1.34.x) in a minor, under the otfabric/engineering API design standard (behaviour that contradicts the specification or the library's documentation is corrected in a minor, with an option that restores the old behaviour where that is safe). Exported API is unchanged apart from the additions above.
+
+- **`PDUTap` is called on `rtu`.** The `ServerPDUTap` doc said it receives "every request a server dispatches"; up to v1.34.x an `rtu` server called it for none. Now it is called for each, a broadcast with a nil `Response`. Restore: a tap skips the exchanges whose `ClientAddr` is the device path (`ServerConfig.URL` without its scheme).
+- **A `ConnectionID` per `Start` on `rtu`.** The `ConnectionID` doc says a serial link has one and that 0 means no connection; up to v1.34.x the requests of an `rtu` server carried 0. They now carry one identifier per `Start`. Restore: none needed; code that took 0 for "the serial line" compares `ClientAddr` instead.
+- **2 stop bits without parity on `rtu`.** MODBUS over Serial Line V1.02 section 2.5.1 requires 2 stop bits when no parity is used, as the client and the `ascii` server default to; up to v1.34.x an `rtu` server with `StopBits` 0 left the port's default, 1 (8N1). It now opens 8N2 without parity and 8x1 with it. Restore: `StopBits: 1`.
+- **Reserved and vendor Diagnostics sub-functions end at the line's silence on `rtu`.** Their data is not two bytes by the specification (section 6.8.1); up to v1.34.x such a request was read as 8 bytes, which cut a longer one short (CRC mismatch, dropped). A two-byte request is read the same. No option: a frame longer than 8 bytes was never served.
+- **`ProtocolViolation.Closed` is false on `rtu`.** A PDU whose length disagrees with its function code was reported with `Closed` true although a serial line closes nothing. Restore: none needed.
+
+**Consumer assessment.** The otfabric modules that require go-modbus (go-modbus-identity, go-modbus-trace, go-sunspec, modbus-gateway, modbus-interop, modbus-simulator, modbusctl, sunspec-explorer, sunspec-interop, sunspecctl) were searched in their local checkouts on 2026-12-12 for `NewServer`, `ServerConfig` and `rtu://`. Every server they start is `tcp://`; none starts an `rtu://` server. go-sunspec's `Server.Serve` passes an application's `ServerConfig` through, so an application that serves SunSpec over `rtu://` sees the changes above. No consumer needs a change.
+
+### Fixed
+
+- A `Stop` or `Shutdown` called from a callback of an `rtu://` server (its handler, `ServerMetrics`, the `Logger`) waited for `StopTimeout` and returned an error matching `context.DeadlineExceeded`, because the serial line's goroutine was counted twice. It now returns at once, as on `tcp`.
+
+### Tests
+
+- `e2e_server_transports_test.go`: every client function over `udp`, `rtuovertcp`, `rtuoverudp` and `asciiovertcp` on loopback and over `rtu` and `ascii` on an in-memory serial line, with the request identity, `PDUTap`, `ServerMetrics` and broadcasts on each.
+- `server_transports_test.go`: configuration refused per scheme and field group, and defaults (`rtu` stop bits included); malformed, oversized and short datagrams, and oversized reads that fail as on Windows; bad CRC and LRC per framing; pipelined requests with Return Query Data and a vendor Diagnostics sub-function; a malformed PDU on `asciiovertcp` that keeps the connection; the bounded datagram queue; callbacks that exit or panic, and datagram workers replaced after every one exited; `Stop` from a handler on each new scheme; concurrent `Stop` calls, the port released by `Stop`, and goroutine leaks; socket faults; `FirstRequestTimeout`, idle `Timeout` and `FrameTimeout` on `rtuovertcp` and `asciiovertcp`.
+- `server_units_test.go`: `UnitIDSet`; the frames of another slave (its answer, a request with a function the handler lacks) unanswered on `rtu`, `ascii`, `rtuovertcp`, `asciiovertcp` and `rtuoverudp` with `UnitIDs`, and answered on `rtu` without it.
+- `internal/transport/server_readers_test.go`: the readers of each framing. New fuzz targets `FuzzHostileRTUStreamRequest`, `FuzzHostileASCIIRequest` and `FuzzHostileDatagramRequest`, with seed corpora, in `make fuzz`.
+
+---
+
+## v1.34.1
+
+**Date:** 2026-12-12
+**Previous release:** v1.34.0
+
+Patch release of the `modbus-cli` binaries: the nested module `cmd/modbus-cli` is built on go-modbus v1.34.0. The library is unchanged. The binaries of v1.34.0 and earlier were built on go-modbus v1.24.0, because the nested module requires a published go-modbus.
+
+### Changed
+
+- `modbus-cli` is built on go-modbus v1.34.0 (was v1.24.0) (RELEASE.md, v1.25.0..v1.34.0). The CLI is a client that sets only the URL, the serial line settings and `Timeout`, with no `RetryPolicy`, `Dialer`, TLS hooks or server, so of the behaviour changes in these releases one reaches it: a `--timeout` above 10 minutes (`MaxTimeout`, since v1.32.0) is refused with exit code 2 (usage) and the message `Timeout: must not exceed MaxTimeout (10m0s)`, where it used to be accepted.
+
+### Tests
+
+- `cmd/modbus-cli` `TestCLI_ArgumentErrors/timeout_above_cap`: `--timeout 11m` exits 2. Built on go-modbus v1.24.0 it fails: the CLI tried to connect and exited 4.
+
+---
+
+## v1.34.0
+
+**Date:** 2026-12-12
+**Previous release:** v1.33.2
+
+Minor release: an `rtu://` server (one slave on a serial line), the serial line's flow control and RS-485 mode for the serial transports, and `Client.SerialPort` (#110, #111, #112); and the adoption of otfabric/engineering policy 1.11 and its review rule OBS-R03: the security reports the library delivers through a queue of its own have capacity that log entries and ordinary observations cannot take, and their losses are counted apart. Nothing changes on the wire of the client. The behaviour changes are under "Breaking" and in [docs/upgrading.md](docs/upgrading.md).
+
+### Added
+
+- `Config.SerialFlowControl` and `Config.SerialRS485` (and the same fields of `TransportConfig`): go-serial's `Config.FlowControl` and `Config.RS485` for the port of `rtu` and `ascii`. `New` refuses a flow control go-serial does not name, RTS/CTS on an RS-485 line and an RTS delay out of go-serial's range with a `*ConfigurationError`. See API.md "Serial line".
+- An `rtu://` server (`NewServer` with `URL: "rtu:///dev/ttyUSB0"`): one slave on a serial line, with the new `ServerConfig` fields `Speed`, `DataBits`, `Parity`, `StopBits`, `SerialFlowControl`, `SerialRS485` and `SerialVerifySettings`. It reads requests by their frame's length, drops frames with a bad CRC, and answers no broadcast (unit id 0); a handler returns `ErrNoResponse` for a unit it does not serve. A Diagnostics Return Query Data request (FC08, sub-function 00 00) carries any N x 2 bytes and ends at the line's silence (Modbus Application Protocol V1.1b3 section 6.8.1). What the port received before `Start` is discarded in `Start`, so a request sent once `Start` returned is served. A callback that calls `runtime.Goexit` leaves its request unanswered (`ServerMetrics.OnError` sees `ErrCallbackExited`) and the server goes on serving the line. See API.md.
+- `Client.SerialPort`: the go-serial port of an `rtu` or `ascii` client while it is open, to read its modem lines or its receiver's state when a request failed.
+- `Server.SecurityEventsDropped`: the reports of the accept loop (`ConnectionMetrics.OnConnectionRejected` and `ServerConnectionMetrics` for a refusal, `AcceptErrorMetrics`) dropped because 64 were waiting, or left when a `Shutdown` gave up. `EventsDropped` includes them.
+- `ClientInfo.SecurityEventsDropped`: the `ClientConnectionMetrics` events dropped because 256 were waiting, and the `TLSHandshakeMetrics` and `ResponseAnomalyMetrics` reports a request dropped beyond 64. `EventsDropped` includes them.
+- [OBSERVABILITY.md](OBSERVABILITY.md#security-event-capacity-since-v1340), "Security-event capacity": admission, saturation, delivery and shutdown of each delivery mechanism of the library that carries security facts. [TESTING.md](TESTING.md) lists the tests per requirement.
+
+### Changed
+
+- The repository follows otfabric/engineering policy 1.11 (was 1.10): `.otfabric/policy.yaml`, AGENTS.md, and the docs check of `docs.yml` at engineering v1.11.2.
+- Server: the reports of the accept loop and its log entries are delivered by two goroutines of the run, each in order with a queue of 64. The reports never wait for the `Logger`: a report callback that does not return normally is logged through the log entries' queue. The drop of reports and the drop of log entries are logged in separate lines. When the run stops while `OnConnectionRejected` runs, the `ServerConnectionMetrics` report of the same refusal, which is not made, is counted in `SecurityEventsDropped` (up to v1.33.x not counted).
+- Client: the goroutine that delivers `ClientConnectionMetrics` events calls no `Logger`. The count of the events it dropped, and the failure of a `ClientConnectionMetrics` that does not return normally, are logged on the client's failure lane; a failure beyond the 16 that lane keeps is counted in `EventsDropped` and logged as "N more calls of ClientConnectionMetrics did not return normally". `Close` waits for the connection events first and only then for the failure lane, so the failure of an observer that runs while `Close` waits is logged within `Close`'s bound, or counted in `AbandonedDeliveries`.
+- Client: a request keeps at most 64 `TLSHandshakeMetrics` and `ResponseAnomalyMetrics` reports apart from its 256 log entries and ordinary observations, in the order they were made. The security reports it drops are counted when they are dropped and logged after the delivery. A TLS handshake report of a re-dial whose `Dialer` or handshake ends its goroutine (`runtime.Goexit`) is counted as dropped (up to v1.33.x lost without a count).
+
+### Breaking
+
+Behaviour changes in a minor, as remediation of a resource-bounding defect under ADR-0021 of otfabric/engineering (OBS-R03, ADR-0022): ordinary traffic could take the capacity of security reports. Exported API is unchanged apart from the two additions. No option restores the previous behaviour: it would bring back a shared admission path for security reports, which ADR-0022 forbids. See [docs/upgrading.md](docs/upgrading.md).
+
+- **Accept loop: a warning no longer precedes its report.** Before: one goroutine wrote each refusal's or failed `Accept`'s warning and then made its report, so a `Logger` that blocked held every later report, and metrics that blocked held every later warning; 64 events shared one queue and one drop count. Now: the reports and the warnings are delivered by two goroutines in no fixed order between them, each with 64 places; a dropped report is counted in `SecurityEventsDropped` and in `EventsDropped`, a dropped warning in `EventsDropped` only, and a refusal whose report and warning are both dropped counts twice in `EventsDropped`. The line "N events of the accept loop (refused connections, failed accepts) were neither logged nor reported while the application was busy" is replaced by "N log entries of the accept loop … were not written: the Logger had 64 waiting" and "N reports of the accept loop … were not made: the application's metrics had 64 waiting". A `Stop` or `Shutdown` called from one of these callbacks waits for the other goroutine within `StopTimeout`, and `AbandonedCallbacks` counts each goroutine it gives up on. Who notices: code that joins a refusal's warning to its report by order, alerting that matches the old line, and a `Stop` from a refusal's report or warning while the other callback blocks (it returns at `StopTimeout` instead of at once).
+- **Client: the connection events' goroutine does not log.** Before: the line counting dropped connection events was written by the goroutine that delivers `ClientConnectionMetrics`, and so was the failure of a `ClientConnectionMetrics` that did not return normally: a `Logger` that blocked there held every later connection event. Now: both are logged on the client's failure lane, possibly after events that came later. Who notices: nobody whose `Logger` returns at once.
+- **Client: a request's security reports have their own 64 places.** Before: a request's log entries, ordinary observations and security reports shared 256 places between two deliveries. Now: 256 for the first two and 64, apart, for `TLSHandshakeMetrics` and `ResponseAnomalyMetrics`. A TCP attempt makes at most 21 and 10 of them, whatever the peer sends (the frames an attempt skips are capped at 10), so neither bound is reached in normal operation. Who notices: nobody, short of a change to that cap.
+
+**Consumer assessment.** The otfabric modules that require go-modbus (go-modbus-identity, go-modbus-trace, go-sunspec, modbus-gateway, modbus-interop `own/go-modbus`, modbus-simulator, modbusctl, sunspec-explorer, sunspec-interop `own/go-sunspec`, sunspecctl) were searched in their local checkouts on 2026-12-12 for `EventsDropped`, `ConnectionMetrics`, `OnConnectionRejected`, `OnAcceptError`, `OnServerConnection`, `OnClientConnection`, `OnTLSHandshake` and `OnResponseAnomaly`. None uses them: the matches in go-sunspec are its own `ServerEventsDropped` and `WriteEventsDropped` events. None depends on the order of a refusal's warning and report or on the log lines replaced. No consumer needs a change.
+
+**Migration examples.**
+
+```go
+// Lost security reports, apart from lost log entries.
+if n := srv.SecurityEventsDropped(); n > 0 {
+	log.Printf("%d refusals or accept failures not reported (%d events lost in all)", n, srv.EventsDropped())
+}
+if info := client.Info(); info.SecurityEventsDropped > 0 {
+	log.Printf("%d connection events or TLS and anomaly reports not made", info.SecurityEventsDropped)
+}
+
+// A refusal's report and its warning arrive in no fixed order: join them by
+// address and reason, or use the ServerConnectionEvent, which carries the
+// ConnectionID.
+func (m *metrics) OnServerConnection(ev modbus.ServerConnectionEvent) {
+	if ev.Kind == modbus.ServerConnectionRejected {
+		m.refused(ev.ConnectionID, ev.RemoteAddr, ev.RejectReason)
+	}
+}
+```
+
+### Tests
+
+- The `rtu://` server on an in-memory serial line: requests of each length rule, broadcasts, bad CRCs, Read FIFO Queue, a request sent right after `Start`, and a handler that calls `runtime.Goexit`. `FuzzHostileRTURequest` feeds a line's bytes to the server's request reader (in `make fuzz`).
+- The serial line settings: `New` refuses each invalid flow control and RS-485 setting, and `NewServer` an RS-485 line with RTS/CTS, TLS and a `ConnectionAuthorizer` on a serial line; `Client.SerialPort` before `Open`, while open and after `Close`.
+
+The first three tests below fail at v1.33.2 by their logic; they were run against v1.33.2 with inert stubs for the new identifiers (`SecurityEventsDropped` returning 0, the client test reading `EventsDropped`).
+
+- `server_seccapacity_test.go`: `TestServerOBSR03_BlockedLoggerDoesNotHoldReports` (at v1.33.2, 0 of 200 refusals reported while the `Logger` blocks), `TestServerOBSR03_BlockedReportsDoNotHoldLogger` (1 of 200 refusals logged while the metrics block); `TestServerOBSR03_SecurityFloodBounded`, `_ReportFailureLoggedOffTheReportLane`, `_ShutdownCountsLeftoversApart`, `_StopFromReportWhileLoggerBlocks`.
+- `client_seccapacity_test.go`: `TestClientOBSR03_LoggerDoesNotHoldConnectionEvents` (at v1.33.2, no connection event delivered after the `Logger` blocked on the drop line); `TestClientOBSR03_ObserverFailureLoggedOffTheLane`, `TestClientInfo_SecurityEventsDropped`; `TestClientOBSR03_CloseWaitsForTheObserverFailure` (an observer that panics on the close `Close` reports, with a `Logger` that blocks on its failure: `AbandonedDeliveries` is 1; 0 when `Close` takes the failure lane's mark before the connection lane has delivered).
+- `internal/deferred`: `TestSecurityCapacity`, `TestAppendSecurity`, `TestFlushThatDoesNotReturnSecurity`; `internal/session`: `TestEngine_RedialThatExits` (the TLS report of a re-dial that exited is counted); `internal/transport`: `TestTCPAttemptRecordsBoundedVolume` (a guard: one TCP attempt records at most 21 ordinary and 10 security observations, whatever the peer sends).
+- Updated for the new behaviour: `TestServerAcceptLog_EntriesBoundedAndCounted` (the new drop line, no security loss), `TestServerAdmission_RejectionReportsBoundedAndCounted`, `_ShutdownWhileRejectionObserverWaits` (the `Rejected` not made after the stop is counted), `_EventAfterDeliveryEnded` (the counts apart), `_StopFromRefusalWarning` (the report is made: it no longer follows the warning), `TestServerEventsDropped`, `TestServerMaxClientsPerHost_Churn` (reads `SecurityEventsDropped`).
+
+---
+
+## v1.33.2
+
+**Date:** 2026-12-12
+**Previous release:** v1.33.1
+
+No library code changes.
+
+### Changed
+
+- `modbus-cli` is built on go-serial v0.7.0 (was v0.5.0) (go-serial RELEASE.md, v0.6.0 and v0.7.0). This reaches the serial Modbus transports (RTU, ASCII), through go-modbus. Both go-serial releases are additive and go-modbus opens the port with go-serial's defaults (no flow control), so a serial link behaves as before. On Linux, opening the port also reads the driver's error counters once (`TIOCGICOUNT`), ignoring a port that keeps none.
+
+---
+
+## v1.33.1
+
+**Date:** 2026-12-12
+**Previous release:** v1.33.0
+
+No library code changes.
+
+### Changed
+
+- Built on go-serial v0.7.0 (was v0.5.0) (go-serial RELEASE.md, v0.6.0 and v0.7.0). This reaches the serial transports (RTU, ASCII, RTU over a serial line). Both go-serial releases are additive: a port opened with go-serial's defaults behaves as before. A serial port now also implements go-serial's `ModemLines` (DTR, RTS, CTS, DSR, RI, DCD) and `LineErrorCounter` (framing and parity errors, overruns, breaks), and go-serial's `Config.FlowControl` exists; go-modbus does not set or expose them in this release. On Linux, `Open` of a serial port also reads the driver's error counters once (`TIOCGICOUNT`), ignoring a port that keeps none.
 
 ---
 

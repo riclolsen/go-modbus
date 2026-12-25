@@ -96,8 +96,16 @@ func (e *connEnd) do(f func()) {
 // shares.
 func (ms *Server) eventBase(id uint64, sock net.Conn) secevent.Event {
 	transport := "tcp"
-	if ms.transportType == modbusTCPOverTLS {
+	switch ms.transportType {
+	case modbusTCPOverTLS:
 		transport = "tcp+tls"
+	case modbusRTUOverTCP:
+		transport = "rtuovertcp"
+	case modbusASCIIOverTCP:
+		transport = "asciiovertcp"
+	case modbusTCP, modbusTCPOverUDP, modbusRTU, modbusRTUOverUDP, modbusASCII:
+		// tcp; the others report no connection events (NewServer refuses
+		// Security on udp, rtuoverudp and ascii; rtu ignores it).
 	}
 	e := secevent.Event{
 		Protocol:  "modbus",

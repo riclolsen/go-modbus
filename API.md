@@ -50,14 +50,14 @@ transport type and the address using the `<scheme>://<address>` format.
 
 | Scheme | Transport | Client | Server |
 |---|---|---|---|
-| `rtu://<device>` | Modbus RTU over serial | ✓ | — |
-| `rtuovertcp://<host:port>` | Modbus RTU framing over TCP | ✓ | — |
-| `rtuoverudp://<host:port>` | Modbus RTU framing over UDP | ✓ | — |
-| `ascii://<device>` | Modbus ASCII over serial | ✓ | — |
-| `asciiovertcp://<host:port>` | Modbus ASCII framing over TCP | ✓ | — |
+| `rtu://<device>` | Modbus RTU over serial | ✓ | ✓ |
+| `rtuovertcp://<host:port>` | Modbus RTU framing over TCP | ✓ | ✓ (since v1.35.0) |
+| `rtuoverudp://<host:port>` | Modbus RTU framing over UDP | ✓ | ✓ (since v1.35.0) |
+| `ascii://<device>` | Modbus ASCII over serial | ✓ | ✓ (since v1.35.0) |
+| `asciiovertcp://<host:port>` | Modbus ASCII framing over TCP | ✓ | ✓ (since v1.35.0) |
 | `tcp://<host:port>` | Modbus TCP (MBAP) | ✓ | ✓ |
 | `tcp+tls://<host:port>` | Modbus TCP over TLS (MBAPS) | ✓ | ✓ |
-| `udp://<host:port>` | Modbus TCP framing over UDP | ✓ | — |
+| `udp://<host:port>` | Modbus TCP framing over UDP | ✓ | ✓ (since v1.35.0) |
 
 **Standard ports:** `PortModbusTCP` (502) and `PortModbusTLS` (802) are package constants for use in URLs or documentation. Modbus RTU over TCP has no standard port.
 
@@ -97,6 +97,16 @@ type Config struct {
     // instead of accepting a device name only (rtu and ascii only; go-serial
     // Config.UncheckedAddress). Default: false. See "Serial port checks" below.
     SerialUncheckedAddress bool
+
+    // SerialFlowControl is the serial line's flow control (rtu and ascii
+    // only; go-serial Config.FlowControl). Default: none. See "Serial line"
+    // below. Since v1.34.0.
+    SerialFlowControl serial.FlowControl
+
+    // SerialRS485 puts the port in RS-485 mode, RTS driven around each frame
+    // sent (rtu and ascii only; go-serial Config.RS485). Default: off. See
+    // "Serial line" below. Since v1.34.0.
+    SerialRS485 serial.RS485Config
 
     // Timeout is the per-request I/O deadline. If 0, a sensible default is applied:
     // 300 ms for RTU, 1 s for all TCP/UDP modes. A context deadline that comes
@@ -189,7 +199,7 @@ type Config struct {
 ```text
 type TransportConfig struct {
     URL, Speed, DataBits, Parity, StopBits, DialTimeout, Dialer, TLSClientCert, TLSRootCAs,
-    SerialVerifySettings, SerialUncheckedAddress
+    SerialVerifySettings, SerialUncheckedAddress, SerialFlowControl, SerialRS485
 }
 
 type ExecutionConfig struct {
@@ -323,6 +333,16 @@ passed through to its `serial.Config`. Both are false by default, and a
   there: an RTU line at 8E1 through socat, for example, or `ascii` with its
   default of 7 data bits. A macOS pseudo-terminal keeps the settings.
 
+**Serial line** — two more go-serial settings reach the port of `rtu` and
+`ascii` as they are (since v1.34.0). `New` and `ValidateConfig` refuse what
+the port cannot take with a `*ConfigurationError` (`ErrConfigurationError`)
+naming the field, before anything is opened:
+
+| Field | go-serial field | What it does | Refused |
+|---|---|---|---|
+| `SerialFlowControl` | `serial.Config.FlowControl` | `serial.FlowRTSCTS` (hardware, RTS and CTS), `serial.FlowXONXOFF` (software) or `serial.FlowDTRDSR` (Windows only; elsewhere the open fails with `serial.ErrUnsupportedPlatform`). Empty or `serial.FlowNone`: none | A value go-serial does not name; `serial.FlowRTSCTS` with `SerialRS485.Enabled`, as RS-485 drives RTS |
+| `SerialRS485` | `serial.Config.RS485` | With `Enabled`, the driver raises and drops RTS around each frame sent: `RtsHighDuringSend` and `RtsHighAfterSend` are RTS's level while and after a frame is sent, `DelayRtsBeforeSend` and `DelayRtsAfterSend` the time between RTS and the frame, `RxDuringTx` keeps the receiver on while sending. Linux and the BSDs whose driver supports it; elsewhere the open fails with `serial.ErrUnsupportedPlatform` | A delay below 0 or above `serial.MaxRS485Delay`, with `Enabled` |
+
 ### 2.2 Lifecycle
 
 ```go
@@ -334,6 +354,7 @@ func (mc *Client) OpenContext(ctx context.Context) error
 func (mc *Client) Close() error
 func (mc *Client) Info() ClientInfo
 func (mc *Client) LastObservedTransactionID() uint16
+func (mc *Client) SerialPort() serial.Port
 ```
 
 `New` validates the URL and configuration but does **not** open a network
@@ -344,6 +365,14 @@ sub-configurations — a convenience alternative to the flat struct literal.
 Call `Open` to establish the transport. `Open` is idempotent — calling it on an
 already-open client is a no-op. `Close` closes all connections, including the
 ones requests are running on.
+
+`SerialPort` returns the go-serial port of an `rtu` or `ascii` client while it
+is open, and nil otherwise (another transport, or no connection open). It is for
+reading the port's state when a request failed: its modem lines
+(`serial.ModemLines`, e.g. CTS held low under RTS/CTS flow control) or what its
+receiver flagged. Reading, writing or closing it takes bytes from the client or
+ends its connection. The port is lent: it stays valid until the client's
+connection closes, and a later `Open` opens a new one.
 
 **`Close` drains, then aborts (since v1.31.0).** Modbus has no release service,
 so `Close` is an abort with a bounded graceful drain. Callers waiting for the
@@ -451,8 +480,14 @@ type ClientInfo struct {
     // request made more than 256 while it held its connection. Since v1.29.0.
     // Also the events a lane dropped (connection events, TLS session tickets,
     // and since v1.32.0 the failure log of Dialer connections), counted when
-    // they are dropped.
+    // they are dropped. The total: it includes SecurityEventsDropped.
     EventsDropped uint64
+    // SecurityEventsDropped: the security observations among them, counted
+    // when they are dropped: connection events beyond the 256 waiting for
+    // ClientConnectionMetrics, and TLSHandshakeMetrics and
+    // ResponseAnomalyMetrics reports beyond the 64 one request keeps apart
+    // from its 256 log entries and ordinary observations. Since v1.34.0.
+    SecurityEventsDropped uint64
     // AbandonedDial: a dial runs that nothing waits for any more
     // (AbandonedDials > 0). Since v1.29.0.
     AbandonedDial bool
@@ -1296,7 +1331,11 @@ is offered for Restart Communications Option (0x0001) or Change ASCII Input Deli
 
 ```go
 type ServerConfig struct {
-    // URL defines where to listen. e.g. "tcp://[::]:502", "tcp+tls://[::]:802"
+    // URL defines the framing and where to listen. e.g. "tcp://[::]:502",
+    // "tcp+tls://[::]:802", "udp://[::]:502", "rtuovertcp://[::]:5020",
+    // "rtuoverudp://[::]:5020", "asciiovertcp://[::]:5021", or the serial
+    // port an rtu:// or ascii:// server is a slave on: "rtu:///dev/ttyUSB0".
+    // See § 3.1.1 for the settings each scheme takes.
     URL string
 
     // Timeout is the idle session timeout: a connection on which no complete
@@ -1304,7 +1343,9 @@ type ServerConfig struct {
     // It does not limit how long a handler may run. Each response is written
     // under a separate deadline of the same duration; a response that cannot
     // be written in full by then (a client that does not read) closes the
-    // connection. Default: 120 s.
+    // connection. Default: 120 s. On udp and rtuoverudp only the deadline of
+    // each answer, on rtu and ascii the frame and inter-character timeout
+    // (see § 3.1.1); default 1 s there.
     Timeout time.Duration
 
     // MaxClients limits concurrent client connections. Default: 10. On
@@ -1466,7 +1507,20 @@ type ServerConfig struct {
 
     // Security, when set with a Sink or a Dispatcher, makes the server report
     // security events (§ 14). Nil (default) reports nothing.
+    // Refused on udp, rtuoverudp and ascii; ignored on rtu.
     Security *SecurityPolicy
+
+    // The serial line of an rtu:// or ascii:// server (see below).
+    Speed, DataBits, StopBits uint
+    Parity                    Parity
+    SerialFlowControl         serial.FlowControl
+    SerialRS485               serial.RS485Config
+    SerialVerifySettings      bool
+
+    // UnitIDs are the slave addresses of a server on a serial framing: a
+    // frame for another unit is dropped. Required on ascii, refused on tcp,
+    // tcp+tls and udp (since v1.35.0; see below and § 3.1.1).
+    UnitIDs UnitIDSet
 }
 
 type ClientFilter interface {
@@ -1493,6 +1547,170 @@ discusses how to choose them.
 const UnlimitedPendingPerHost = ^uint(0)
 ```
 
+**An `rtu://` server** is one slave on a serial line. `Speed` (default 19200),
+`DataBits` (default 8), `Parity` (default none, the zero value of `Parity`),
+`StopBits` (default 2 without parity and 1 with it, MODBUS over Serial Line
+V1.02 section 2.5.1, since v1.35.0; up to v1.34.x the port's default, 1),
+`SerialFlowControl`, `SerialRS485` and `SerialVerifySettings` set its port as
+the client's fields of the same names do; `Timeout` (default 1 s) bounds how
+long the rest of a frame may take once its first byte arrived. The server reads
+each request by the length its frame says (a function this library does not
+serve ends at the line's silence, t3.5), drops a frame whose CRC does not match
+with what follows it until the line is silent, serves each request in turn and
+writes its answer, except to a broadcast (unit id 0), whose writes it serves
+without answering. `UnitIDs` (since v1.35.0) are the slave addresses it is: a
+frame for any other unit is dropped before it is served, as only the addressed
+slave answers (section 2.2). Without `UnitIDs` every unit id reaches the
+handler, as up to v1.34.x: that does not conform on a line shared with other
+slaves, where the server would answer their requests (a function the handler
+lacks with Illegal Function, a malformed one with Illegal Data Value) unless
+the handler returns `ErrNoResponse` for them and the request is well-formed.
+Set `UnitIDs` there. `MaxClients`, the per-host limits, `AllowClient` and the
+TLS settings do not apply to it; `ConnectionAuthorizer` and `ConfigureTLS` are
+configuration errors. A Diagnostics request (FC08) of a sub-function the
+specification defines has two bytes of data, except Return Query Data
+(sub-function 00 00), whose data of any N x 2 bytes ends at the line's silence
+(Modbus Application Protocol V1.1b3 section 6.8.1); so does a reserved or
+vendor sub-function, whose data reaches the handler (since v1.35.0; up to
+v1.34.x it was read as 8 bytes). What the port received before `Start` is
+discarded in `Start`: a request the master sends once `Start` returned is
+served. A callback that calls `runtime.Goexit` leaves its request unanswered
+and is reported to `ServerMetrics.OnError` as `ErrCallbackExited`; the server
+goes on serving the line from the next request. Since v1.35.0 it calls `PDUTap`
+(a broadcast with a nil `Response`), reports a per-`Start` `ConnectionID` (0 up
+to v1.34.x), counts dropped frames in `FramesDropped`, and a `Stop` or
+`Shutdown` called from one of its callbacks returns at once (up to v1.34.x it
+waited `StopTimeout`). See [docs/upgrading.md](docs/upgrading.md).
+
+```go
+type UnitIDSet struct{ /* unexported */ }                // since v1.35.0
+func NewUnitIDSet(ids ...uint8) (UnitIDSet, error)
+func MustUnitIDSet(ids ...uint8) UnitIDSet
+func (s UnitIDSet) Contains(id uint8) bool
+func (s UnitIDSet) IsEmpty() bool
+func (s UnitIDSet) IDs() []uint8
+```
+
+`ServerConfig.UnitIDs` is a `UnitIDSet`, a value comparable with `==` so that
+`ServerConfig` stays comparable. `NewUnitIDSet` takes slave addresses 1 to 247
+(0 is the broadcast address, 248 to 255 are reserved; section 2.2), each once,
+and refuses anything else with a `*ConfigurationError` for `UnitIDs`.
+
+```go
+conf := modbus.ServerConfig{URL: "ascii:///dev/ttyUSB0", UnitIDs: modbus.MustUnitIDSet(17)}
+```
+
+#### 3.1.1 Server transports
+
+Every scheme serves the same `RequestHandler`, `Authorizer`, `Metrics` (its
+extensions included), `PDUTap` and `Logger`; the request identity
+(`ConnectionID`, `RequestSeq`), the callback guards (a panic answers Server
+Device Failure, `runtime.Goexit` leaves the request unanswered and is reported
+as `ErrCallbackExited`) and `Stop`/`Shutdown`/`StopTimeout` behave alike. What
+differs is the framing, the settings each takes, which units and frames are
+answered.
+
+| Scheme | Framing | Connection settings¹ | TLS settings² | Serial settings³ | `UnitIDs` | Broadcast (unit 0) | Frame it cannot use |
+|---|---|---|---|---|---|---|---|
+| `tcp`, `tcp+tls` | MBAP on each accepted connection | apply | `tcp+tls` only; on `tcp` the hooks are refused, the rest ignored | ignored | refused | served and answered | connection closed (`CloseMalformedFrame`) |
+| `udp` | one MBAP request per datagram | refused | refused | refused | refused | served and answered | dropped and counted |
+| `rtuovertcp` | RTU frame (CRC) on each accepted connection | apply | refused | refused | optional; empty: every unit | served, not answered | connection closed (`CloseMalformedFrame`) |
+| `asciiovertcp` | ASCII frame (LRC) on each accepted connection | apply | refused | refused | optional; empty: every unit | served, not answered | dropped and counted, connection kept |
+| `rtuoverudp` | one RTU frame per datagram | refused | refused | refused | optional; empty: every unit | served, not answered | dropped and counted |
+| `rtu` | RTU on a serial line | ignored | the hooks refused, the rest ignored | apply | optional; empty: every unit (v1.34.x) | served, not answered | dropped and counted |
+| `ascii` | ASCII on a serial line | refused | refused | apply | required | served, not answered | dropped and counted |
+
+¹ `MaxClients`, `MaxClientsPerHost`, `MaxPendingPerHost`, `AllowClient`,
+`AllowClientTimeout`, `FirstRequestTimeout`, `FrameTimeout`. ² `TLSServerCert`,
+`TLSClientCAs`, `TLSHandshakeTimeout`, `ConnectionAuthorizerTimeout`, and the
+hooks `ConnectionAuthorizer` and `ConfigureTLS`. ³ `Speed`, `DataBits`,
+`Parity`, `StopBits`, `SerialFlowControl`, `SerialRS485`,
+`SerialVerifySettings`. "Refused" means `NewServer` returns a
+`*ConfigurationError` naming the field. The schemes new in v1.35.0 refuse every
+field that does not apply to them; `tcp` and `rtu` ignore them, as they did,
+so that their v1.34 configurations keep working.
+
+A broadcast is not answered on a serial line because the line defines it so
+(MODBUS over Serial Line V1.02 section 2.1); its writes are still served.
+`rtuovertcp`, `asciiovertcp` and `rtuoverudp` stay silent to it too: that is
+this library's choice, as gateways carrying serial frames do. `udp` and `tcp`
+give unit id 0 no such meaning. A frame whose CRC or LRC does not match is not
+answered, as a device that detects a communication error does not answer
+(Modbus Application Protocol V1.1b3 section 7). A frame for a unit outside a
+non-empty `UnitIDs` is dropped before it is served: the handler,
+`ServerMetrics`, `Authorizer` and `PDUTap` see nothing of it, and it is counted
+in `FramesDropped`.
+
+On every framing but `tcp` and `tcp+tls` the end of a frame is known (its CRC
+or LRC, its datagram, the line's silence): a PDU whose length disagrees with
+its function code inside a well-formed frame is answered with Illegal Data
+Value and the next frame is served. On `tcp` and `tcp+tls`, where the MBAP
+length is then out of step, the connection is closed after the answer. A
+handler that returns `ErrProtocolError` closes a connection on every scheme
+that has one.
+
+No specification defines MBAP over UDP or RTU or ASCII frames over TCP or UDP;
+these servers read exactly what this library's client of the same scheme
+writes:
+
+- **`udp`, `rtuoverudp`**: one request per datagram, answered to the datagram's
+  source. A datagram larger than the largest request (260 bytes MBAP, 256 RTU),
+  shorter than a header, whose MBAP length is not the rest of the datagram,
+  whose protocol ID is not 0 or whose CRC does not match is dropped, counted in
+  `FramesDropped` and logged, never answered (also a datagram the system fails
+  to read because it is larger than the buffer, as Windows does). One goroutine
+  reads the socket and runs no application code; 16 workers serve the
+  requests, with at most 16 more waiting: a request beyond them is dropped and
+  counted. `Timeout` (default 1 s) is the deadline of each answer. `Addr`
+  returns the socket's address. The server has no connections: every request
+  of a `Start` shares one `ConnectionID`, `ClientAddr` is the datagram's
+  source, and `ConnectionMetrics`, `ConnectionLifecycleMetrics`,
+  `ConnectionCloseMetrics` and `CloseConnection` see nothing of it.
+- **`rtuovertcp`**: a request ends where the length its function code and byte
+  count give says. A request whose length its frame does not give (Return
+  Query Data, FC08 sub-function 00 00, whose data is any N x 2 bytes, Modbus
+  Application Protocol V1.1b3 section 6.8.1; a reserved or vendor FC08
+  sub-function; a function code the server does not frame) ends at the first
+  length, up to 256 bytes, at which the CRC matches: data whose own last two
+  bytes happen to be its CRC (a chance of 1 in 65536 for each length tried)
+  ends the request early. The server never reads past a well-formed frame, so
+  pipelined requests are each answered in order. A frame whose CRC does not
+  match, or that reaches 256 bytes without one, closes the connection: a TCP
+  stream has no silence to find the next frame by. It is reported as
+  `CloseMalformedFrame` and to `ProtocolViolationMetrics`. A tunnel therefore
+  carries no other slave's answers: read as a request, one fails its CRC.
+- **`asciiovertcp`**, **`ascii`**: a frame starts at `:` (a second `:` restarts
+  it) and ends at CR LF (MODBUS over Serial Line V1.02 section 2.5.2.1); bytes
+  outside a frame are skipped. A frame whose LRC does not match, that is
+  malformed or longer than 513 characters is dropped and counted, and the next
+  frame is read. On `ascii`, `Timeout` (default 1 s) is the inter-character
+  timeout: a frame with a longer gap is dropped. On `asciiovertcp`
+  `FrameTimeout` runs from each `:`, so bytes outside a frame and frames
+  dropped before it do not count toward it. `ascii` takes the serial settings
+  of `rtu` with the client's defaults: `DataBits` 7, `StopBits` 2 without
+  parity and 1 with it (section 2.5.2). The end of frame is always LF: a
+  Diagnostics Change ASCII Input Delimiter request (FC08 sub-function 00 03)
+  reaches the handler, but the server does not change its delimiter; a handler
+  should answer it with `ErrIllegalFunction`.
+- **`rtuovertcp`, `asciiovertcp`** take the defaults and the connection
+  settings of `tcp` (`Timeout` 120 s, `MaxClients` 10).
+
+**UDP and spoofing.** The source address of a datagram is not authenticated:
+a `udp` or `rtuoverudp` server admits no source and keeps no per-source state,
+because a spoofed source would take another's share. An answer goes to
+whatever source the datagram names, and can be much larger than its request:
+up to about 32 times on `udp` (Report Server ID, FC17: a request of 8 bytes,
+an answer of up to 260) and about 64 times on `rtuoverudp` (FC17: 4 bytes, up
+to 256), depending on the function codes the handler serves and what it
+answers. A reachable UDP server can therefore be used to amplify traffic
+towards a third party. Choosing the scheme is the explicit choice of an
+unauthenticated transport, as `tcp://` is. Serve it on a trusted network only,
+behind a firewall that drops datagrams from elsewhere. An `Authorizer`
+decision on `ClientAddr` authenticates nothing on UDP: it can refuse sources,
+never grant them, since a datagram that forges an allowed source has its
+writes executed without the forger seeing the answer. See
+[SECURITY.md](SECURITY.md).
+
 ### 3.2 Lifecycle
 
 ```go
@@ -1510,11 +1728,13 @@ func (ms *Server) CloseConnection(id ConnectionID) bool            // since v1.2
 func (ms *Server) MetricsExtensions() ServerMetricsExtensions      // since v1.24.0
 func (ms *Server) AbandonedCallbacks() int                         // since v1.29.0
 func (ms *Server) EventsDropped() uint64                            // since v1.30.0
+func (ms *Server) SecurityEventsDropped() uint64                    // since v1.34.0
 func (ms *Server) AbandonedCallbacksTotal() uint64                  // since v1.32.0
 func (ms *Server) DecisionStats() ServerDecisionStats               // since v1.32.0
 func (ms *Server) TLSHandshakesPastDeadline() int                   // since v1.33.0
 func (ms *Server) TLSHandshakesPastDeadlineTotal() uint64           // since v1.33.0
 func (ms *Server) AbandonedCloses() uint64                          // since v1.33.0
+func (ms *Server) FramesDropped() uint64                            // since v1.35.0
 ```
 
 `NewServer` validates the configuration and handler (handler must be non-nil).
@@ -1529,12 +1749,24 @@ accept loop and all handler goroutines exit or `ctx` expires (returning
 `ctx.Err()`). When `ctx` expires first, what is left running is the
 application's callbacks that ignored the stop, each on its own goroutine, and
 nothing of the library beside them; `AbandonedCallbacks` counts them (one per
-connection, one for the delivery of the accept loop's events) until they
+connection, one for the delivery of the accept loop's reports and, since
+v1.34.0, one for its log entries) until they
 return, also after the server was started again (since v1.29.0), and
 `AbandonedCallbacksTotal` counts every one ever abandoned (since v1.32.0).
 `EventsDropped` counts the log entries and reports the server dropped because
 their goroutine was still in a callback: of the accept loop beyond 64 waiting,
-of a connection's reader beyond 256 (since v1.30.0).
+of a connection's reader beyond 256 (since v1.30.0). Since v1.34.0 the
+accept loop's reports and its log entries wait apart, 64 each, and
+`SecurityEventsDropped` counts the reports dropped (refusals of the accept
+loop, failed accepts), which `EventsDropped` includes
+([OBSERVABILITY.md](OBSERVABILITY.md#security-event-capacity-since-v1340)).
+`FramesDropped` (since v1.35.0) counts the frames the server dropped without
+answering and without closing a connection: on `rtu`, `ascii` and
+`asciiovertcp` a frame whose CRC or LRC does not match or that is malformed,
+too long or cut short; on `udp` and `rtuoverudp` a datagram that is not one
+well-formed request and a request beyond the bounded queue; and with `UnitIDs`
+a frame for another unit (§ 3.1.1). Frames for other units are not logged: on
+a shared line they are ordinary traffic.
 `TLSHandshakesPastDeadline` counts the TLS handshakes still running more than
 `TLSHandshakeTimeout` plus 100 ms after they began, which only the
 application's code (a verification callback of `ConfigureTLS`, the key of
@@ -2498,15 +2730,20 @@ method that logs, on a server from the server's own goroutines (per connection
 the goroutine that serves it and the one that reads its requests). Since
 v1.26.0 the entries of the accept loop (a refused or replaced connection, a
 failed `Accept`) are written by a goroutine of the server instead, in order, so
-that admitting connections never waits for the Logger. Since v1.27.0 the same
-goroutine delivers the metrics reports of these events, each after its log
-entry: while the application is busy at most 64 events wait, the others are
-dropped, and their number is logged at warning level once it takes events
-again. `Stop` and `Shutdown` wait for that goroutine as for the server's
-others, so the events handed over before them are delivered first; called
-from a callback on it, they do not wait for it, and the events still waiting
-are not delivered, nor are they after a `Shutdown` that returned because its
-context ended. Up to v1.25.0 the accept loop called the Logger
+that admitting connections never waits for the Logger. From v1.27.0 to
+v1.33.x the same goroutine delivered the metrics reports of these events,
+each after its log entry. Since v1.34.0 the reports are delivered by a
+goroutine of their own, which never waits for the Logger, so an entry is no
+longer written before the report of its event: while the Logger is busy at
+most 64 entries wait, the others are dropped, counted in
+`Server.EventsDropped`, and their number is logged at warning level once it
+takes entries again; the reports have their own 64 places and their own
+count, `Server.SecurityEventsDropped`. `Stop` and `Shutdown` wait for both
+goroutines as for the server's others, so the events handed over before them
+are delivered first; called from a callback on one of them, they do not wait
+for that one (they wait for the other within `StopTimeout`), and the events
+still waiting are not delivered, nor are they after a `Shutdown` that
+returned because its context ended. Up to v1.25.0 the accept loop called the Logger
 itself, and a call that waited held every new connection. A method that does not return normally is stopped there: its entry is
 lost, the library goes on, and the failure is written once, at error level with
 the stack, through the same Logger's `Errorf` (on the formatted path, whatever
@@ -2620,9 +2857,9 @@ on a buffered channel).
 | Interface | Runs on | A method that does not return normally |
 |---|---|---|
 | `ClientMetrics`, `AttemptMetrics` | the goroutine that called the client method | is stopped there and logged at error level with its stack, through `Config.Logger`. The request goes on as if the method had returned; its result is unchanged. Up to v1.15.3 it unwound into the caller |
-| `ServerMetrics`, `ConnectionMetrics` | the goroutine that serves the client's connection; for `ConnectionMetrics`, a refusal of the accept loop (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`) is reported by the goroutine that delivers the accept loop's events (up to v1.26.0, the accept loop) | is stopped there and logged at error level with its stack, as for a handler method. The request is served and answered as if the method had returned, and the other methods are still called for it |
+| `ServerMetrics`, `ConnectionMetrics` | the goroutine that serves the client's connection; for `ConnectionMetrics`, a refusal of the accept loop (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`) is reported by the goroutine that delivers the accept loop's reports (up to v1.26.0, the accept loop) | is stopped there and logged at error level with its stack, as for a handler method. The request is served and answered as if the method had returned, and the other methods are still called for it |
 | `TLSHandshakeMetrics`, `ProtocolViolationMetrics` (server) | the connection's goroutine | is stopped there and logged; the server goes on as if it had returned |
-| `AcceptErrorMetrics` | the goroutine that delivers the accept loop's events (up to v1.26.0, the accept loop) | is stopped there and logged; the server goes on as if it had returned |
+| `AcceptErrorMetrics` | the goroutine that delivers the accept loop's reports (up to v1.26.0, the accept loop) | is stopped there and logged; the server goes on as if it had returned |
 | `TLSHandshakeMetrics` (client), `ResponseAnomalyMetrics` | the goroutine that dials, or that runs the request | is stopped there and logged through `Config.Logger`; the dial or the request goes on unchanged |
 | `ServerConnectionMetrics` | the connection's goroutine; for a refusal of the accept loop, the goroutine that delivers its events (up to v1.26.0, the accept loop) | is stopped there and logged; the server goes on as if it had returned |
 | `AuthorizationDecisionMetrics` | the connection's goroutine | is stopped there and logged; the request is served or refused as decided |
@@ -2749,9 +2986,11 @@ reason, are not reported. The method runs after the connection was closed,
 with no lock held. `RejectNotAllowed` and `RejectNotAuthorized` are reported on
 the connection's goroutine. Since v1.27.0 the refusals of the accept loop
 (`RejectMaxClients`, `RejectPerHostLimit`, `RejectTLSHandshakeEvicted`,
-`RejectAdmissionEvicted`) are reported in order by the goroutine that delivers the accept loop's events
+`RejectAdmissionEvicted`) are reported in order by the goroutine that delivers the accept loop's reports
 (see `Logger`), which the accept loop does not wait for: at most 64 wait while
-the method is slow, the others are dropped and counted. Up to v1.26.0 they ran
+the method is slow, the others are dropped and counted in
+`Server.SecurityEventsDropped` (since v1.34.0; up to v1.33.x in one count with
+the log entries). Up to v1.26.0 they ran
 on the accept loop and delayed it. It should return quickly. `RejectReason` has a `String` method (`"max clients"`, `"tls handshake
 evicted"`, `"not allowed"`, `"per-host limit"`, `"not authorized"`, `"admission evicted"`).
 
@@ -2972,9 +3211,10 @@ type AcceptErrorMetrics interface {
 
 Called for every failed `Accept` while the server is not stopping (no file
 descriptors left, for example), with the wait before the next attempt. Since
-v1.27.0 it is called by the goroutine that delivers the accept loop's events
+v1.27.0 it is called by the goroutine that delivers the accept loop's reports
 (see `Logger`), which the accept loop does not wait for; up to v1.26.0 it ran
-on the accept loop and delayed it.
+on the accept loop and delayed it. A report beyond the 64 waiting is dropped
+and counted in `Server.SecurityEventsDropped` (since v1.34.0).
 
 ### `ProtocolViolationMetrics` (optional, server)
 
@@ -4045,7 +4285,10 @@ The tests are in `ownership_test.go`; `TestPDUTap_ContextAndOwnership` and
 A server can report what it observes about connections as structured events:
 who connected, which connections it refused and why, how each one ended. It is
 off until `ServerConfig.Security` has a sink, and then it only observes: no
-connection or request is treated differently.
+connection or request is treated differently. It reports on the servers with
+connections: `tcp`, `tcp+tls`, `rtuovertcp` and `asciiovertcp` (the event's
+transport is the scheme). `udp`, `rtuoverudp` and `ascii` have no connections
+and refuse it (a `*ConfigurationError` on field `Security`); `rtu` ignores it.
 
 ```go
 sink := secevent.NewJSONLinesSink(os.Stdout) // or secevent.SinkFunc(func(e secevent.Event) { ... })

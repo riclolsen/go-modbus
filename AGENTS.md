@@ -2,11 +2,11 @@
 
 ## What this is
 
-Pure Go Modbus library: client over TCP, TLS (MBAPS), RTU, ASCII, UDP and the tunnelled serial framings; server over TCP and TLS; typed codecs (`codec/`), batched reads (`batch/`), SunSpec discovery (`sunspec/`) and the `modbus-cli` tool (`cmd/modbus-cli/`). Profile: **protocol-library**. Claim levels: [INTEROPERABILITY.md](INTEROPERABILITY.md), [LIMITATIONS.md](LIMITATIONS.md).
+Pure Go Modbus library: client over TCP, TLS (MBAPS), RTU, ASCII, UDP and the tunnelled serial framings; server over the same transports (TCP, TLS, UDP, RTU and ASCII on a serial line, and the tunnelled serial framings); typed codecs (`codec/`), batched reads (`batch/`), SunSpec discovery (`sunspec/`) and the `modbus-cli` tool (`cmd/modbus-cli/`). Profile: **protocol-library**. Claim levels: [INTEROPERABILITY.md](INTEROPERABILITY.md), [LIMITATIONS.md](LIMITATIONS.md).
 
 ## Organisation standards
 
-This repository follows **otfabric/engineering policy 1.10**, profile **protocol-library** (`.otfabric/policy.yaml`, mode `enforce`). Where this file and the organisation standards disagree, this file wins here — say so in your report.
+This repository follows **otfabric/engineering policy 1.11**, profile **protocol-library** (`.otfabric/policy.yaml`, mode `enforce`). Where this file and the organisation standards disagree, this file wins here — say so in your report.
 
 ## Where the truth lives
 

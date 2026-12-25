@@ -160,7 +160,7 @@ built-in retry policies. `ErrBadCRC`, `ErrBadLRC`, `ErrShortFrame` and
 
 | Sentinel | Meaning |
 |---|---|
-| `secevent.ErrNoSink` | `secevent.NewDispatcher` got a `Config` without a `Sink`. A `ServerConfig.Security` with both `Sink` and `Dispatcher`, or a negative `QueueSize`, `MaxAggregateKeys` or `MaxRaw`, is a `*ConfigurationError` on field `Security` instead |
+| `secevent.ErrNoSink` | `secevent.NewDispatcher` got a `Config` without a `Sink`. A `ServerConfig.Security` with both `Sink` and `Dispatcher`, or a negative `QueueSize`, `MaxAggregateKeys` or `MaxRaw`, is a `*ConfigurationError` on field `Security` instead, as is any `ServerConfig.Security` on a `udp`, `rtuoverudp` or `ascii` server |
 
 ### Package `codec`
 

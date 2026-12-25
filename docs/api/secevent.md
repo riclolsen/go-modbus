@@ -308,7 +308,8 @@ type Event struct {
 	Severity Severity
 	Action   Action
 
-	// Protocol is "modbus", Transport "tcp" or "tcp+tls", Role "server".
+	// Protocol is "modbus", Transport "tcp", "tcp+tls", "rtuovertcp" or
+	// "asciiovertcp" (the URL scheme of the server), Role "server".
 	Protocol  string
 	Transport string
 	Role      string

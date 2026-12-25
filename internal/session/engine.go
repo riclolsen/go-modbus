@@ -98,6 +98,11 @@ type Config struct {
 	// request dropped since the last one (see deferred.Limit), and by the
 	// lane of Connections how many events it dropped.
 	OnDropped func(n int)
+	// SecurityDropped, when set, counts the security observations a request
+	// dropped (see deferred.SecurityLimit), as it drops them, and
+	// OnSecurityDropped is told of them after a delivery, as OnDropped is.
+	SecurityDropped   *atomic.Uint64
+	OnSecurityDropped func(n int)
 	// Dropped, when set, counts the events the lane of Connections dropped,
 	// as it drops them (OnDropped is then not to count them again).
 	Dropped *atomic.Uint64
@@ -301,7 +306,7 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 
 	var rec *deferred.Recorder
 	if e.cfg.Defer || e.cfg.Attempts != nil || e.conns != nil {
-		rec = deferred.New(e.cfg.OnDropped)
+		rec = deferred.New(e.cfg.OnDropped).WithSecurity(e.cfg.SecurityDropped, e.cfg.OnSecurityDropped)
 		ctx = deferred.With(ctx, rec)
 		// Last: after the turn has been released, also when a callback ends
 		// the goroutine.
@@ -347,7 +352,7 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 		}
 		attemptStart := time.Now()
 		res, used, closeUsed, err := e.executeOnce(ctx, req, pool, attempt)
-		abandoned := e.endAttempt()
+		lost, inDrain := e.endAttempt()
 		if held {
 			e.releaseTurn()
 			held = false
@@ -382,8 +387,11 @@ func (e *Engine) Execute(ctx context.Context, req *adu.Request) (*adu.Response, 
 			// Closing a connection takes a moment, and a TLS one tells the peer first:
 			// a response can still arrive once Close has begun. An attempt the
 			// drain counted abandoned fails too, also when it ended before
-			// Close closed its connection.
-			if abandoned || e.isClosed() {
+			// Close closed its connection, and so does one whose callbacks
+			// (Config.Attempts, Config.Defer) closed the client after it
+			// ended. One that ended while Close drained, which Drain counted
+			// finished, succeeds however late it gets here.
+			if lost || (!inDrain && e.isClosed()) {
 				return nil, protocol.ErrClientNotOpen
 			}
 			return res, nil
@@ -541,17 +549,24 @@ func (e *Engine) beginAttempt() bool {
 }
 
 // endAttempt counts an attempt that ended, and tells Drain when it was the
-// last. It reports whether a Drain had counted the attempt abandoned.
-func (e *Engine) endAttempt() (abandoned bool) {
+// last. It reports whether the attempt is lost: a Drain had counted it
+// abandoned, or Close had already closed the engine when it ended (its
+// response arrived as Close tore the connections down). It also reports
+// whether it ended while Close drained: Drain then counts it finished, and
+// once the last attempt has ended Close goes on and closes the engine, which
+// such an attempt must not take for a Close after its end. Both are read
+// under the lock that ends the attempt.
+func (e *Engine) endAttempt() (lost, inDrain bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	abandoned = e.abandonedAt
+	lost = e.abandonedAt || e.closed
+	inDrain = e.draining
 	e.inflight--
 	if e.draining && e.inflight == 0 && !e.drainedClosed {
 		e.drainedClosed = true
 		close(e.drained)
 	}
-	return abandoned
+	return lost, inDrain
 }
 
 // Drain begins Close gracefully: no attempt starts any more, the requests
@@ -669,13 +684,19 @@ func (e *Engine) redial(ctx context.Context, d *redial, attempt int) {
 	// A Dialer (or the connection's code, or a TLS callback) that ends this
 	// goroutine with runtime.Goexit must not leave the re-dial running for
 	// good: it ends with ErrCallbackExited, and the next request dials again.
+	// Its drops are told of by the request's Recorder it is appended to;
+	// the security ones are counted here, as they happen.
+	local := deferred.New(nil).WithSecurity(e.cfg.SecurityDropped, nil)
 	ended := false
 	defer func() {
 		if !ended {
+			// What the dial recorded is not delivered: the security
+			// observations among it (a TLS handshake) are counted as
+			// dropped; the log entries are lost, as the goroutine is.
+			local.Discard()
 			e.gate.endRedial(d, fmt.Errorf("modbus: the dial ended its goroutine: %w", protocol.ErrCallbackExited), false)
 		}
 	}()
-	local := deferred.New(nil)
 	cctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stop := context.AfterFunc(e.closedCtx, func() { cancel(protocol.ErrClientNotOpen) })

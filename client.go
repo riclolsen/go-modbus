@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/otfabric/go-serial"
+
 	"github.com/otfabric/go-modbus/internal/adu"
 	"github.com/otfabric/go-modbus/internal/appframe"
 	"github.com/otfabric/go-modbus/internal/deferred"
@@ -92,6 +94,24 @@ type Config struct {
 	// to before the transport can tell whether it is a serial port: set it
 	// only for a device from a trusted source. No effect on other systems.
 	SerialUncheckedAddress bool
+	// SerialFlowControl sets the serial line's flow control (rtu and ascii
+	// only; go-serial Config.FlowControl): serial.FlowRTSCTS (hardware, RTS
+	// and CTS), serial.FlowXONXOFF (software) or serial.FlowDTRDSR (Windows
+	// only: elsewhere the open fails with serial.ErrUnsupportedPlatform).
+	// Empty or serial.FlowNone (the default) uses none. A value go-serial does
+	// not know, or serial.FlowRTSCTS with SerialRS485.Enabled (RS-485 drives
+	// RTS), is a configuration error. Since v1.34.0.
+	SerialFlowControl serial.FlowControl
+	// SerialRS485 puts the serial line's port in RS-485 mode (rtu and ascii
+	// only; go-serial Config.RS485), where the driver raises and drops RTS
+	// around each frame it sends: RtsHighDuringSend and RtsHighAfterSend give
+	// RTS's level while and after a frame is sent, DelayRtsBeforeSend and
+	// DelayRtsAfterSend the time between RTS and the frame, RxDuringTx keeps
+	// the receiver on while sending. Ignored unless Enabled. A negative delay
+	// or one above serial.MaxRS485Delay is a configuration error. Linux and
+	// the BSDs the driver supports it on; elsewhere the open fails with
+	// serial.ErrUnsupportedPlatform. Since v1.34.0.
+	SerialRS485 serial.RS485Config
 	// Timeout sets the request timeout value. A request ends at Timeout or at
 	// its context's deadline, whichever comes first, so a context deadline can
 	// shorten a request but not extend it. On tcp, tcp+tls, rtuovertcp,
@@ -311,6 +331,10 @@ type TransportConfig struct {
 	// fields of the same name (rtu and ascii only, false by default).
 	SerialVerifySettings   bool
 	SerialUncheckedAddress bool
+	// SerialFlowControl and SerialRS485: see the Config fields of the same
+	// name (rtu and ascii only). Since v1.34.0.
+	SerialFlowControl serial.FlowControl
+	SerialRS485       serial.RS485Config
 }
 
 // ExecutionConfig groups execution and retry settings. Use with NewConfig
@@ -358,6 +382,8 @@ func NewConfig(tc TransportConfig, ec ExecutionConfig, oc ObservabilityConfig) C
 
 		SerialVerifySettings:   tc.SerialVerifySettings,
 		SerialUncheckedAddress: tc.SerialUncheckedAddress,
+		SerialFlowControl:      tc.SerialFlowControl,
+		SerialRS485:            tc.SerialRS485,
 	}
 }
 
@@ -411,6 +437,10 @@ func (c *clientClosing) wait() bool {
 
 // Modbus client object.
 type Client struct {
+	// serial is the port wrapper of an rtu:// or ascii:// client's last
+	// connection (SerialPort).
+	serial atomic.Pointer[serialPortWrapper]
+
 	conf          Config
 	endpoint      string
 	logger        *logger
@@ -454,9 +484,14 @@ type Client struct {
 	// session.Gate): the one re-dial of the single connection, and the
 	// goroutines that run the client's transport code for a request.
 	gate *session.Gate
-	// eventsDropped counts the observations requests dropped (see
-	// deferred.Limit and ClientInfo.EventsDropped).
-	eventsDropped atomic.Uint64
+	// eventsDropped counts the ordinary observations and log entries the
+	// client dropped (see deferred.Limit and ClientInfo.EventsDropped), and
+	// securityEventsDropped the security observations: the connection events
+	// of ClientConnectionMetrics, and the TLSHandshakeMetrics and
+	// ResponseAnomalyMetrics reports of requests (see deferred.SecurityLimit
+	// and ClientInfo.SecurityEventsDropped).
+	eventsDropped         atomic.Uint64
+	securityEventsDropped atomic.Uint64
 	// transportFailures holds the failures of the methods of Config.Dialer
 	// connections until they can be logged (see callTransport).
 	transportFailures failureLog
@@ -506,7 +541,7 @@ func New(conf Config) (mc *Client, err error) {
 		mc.anomalyMetrics, _ = conf.Metrics.(ResponseAnomalyMetrics)
 	}
 	if fn := mc.connectionObserver(); fn != nil {
-		mc.connReporter = session.NewReporter(fn, lane.New(deferred.Limit, &mc.eventsDropped, mc.connectionEventsDropped))
+		mc.connReporter = session.NewReporter(fn, lane.New(deferred.Limit, &mc.securityEventsDropped, mc.connectionEventsDropped))
 	}
 
 	switch clientType {
@@ -681,6 +716,10 @@ func New(conf Config) (mc *Client, err error) {
 	// As many as the client keeps of its Dialer's connections.
 	mc.retryHook.limit = mc.abandonedConnLimit()
 
+	if err = checkSerialLine(mc.conf.SerialFlowControl, mc.conf.SerialRS485); err != nil {
+		return nil, err
+	}
+
 	if len(mc.conf.AllowedFunctionCodes) > 0 {
 		// Own copy: the caller's slice must not change the list later.
 		mc.conf.AllowedFunctionCodes = append([]FunctionCode(nil), mc.conf.AllowedFunctionCodes...)
@@ -698,6 +737,31 @@ func New(conf Config) (mc *Client, err error) {
 	}
 
 	return
+}
+
+// checkSerialLine checks Config.SerialFlowControl and Config.SerialRS485: a
+// flow control go-serial knows, not RTS/CTS on an RS-485 line (which drives
+// RTS itself), and RTS delays go-serial takes.
+func checkSerialLine(flow serial.FlowControl, rs485 serial.RS485Config) error {
+	if f, err := serial.ParseFlowControl(string(flow)); err != nil || (flow != "" && f != flow) {
+		return newConfigurationError("SerialFlowControl",
+			fmt.Sprintf("%q is not a flow control (valid: none, rts-cts, dtr-dsr, xon-xoff)", string(flow)))
+	}
+	if !rs485.Enabled {
+		return nil
+	}
+	if flow == serial.FlowRTSCTS {
+		return newConfigurationError("SerialFlowControl", "rts-cts with SerialRS485.Enabled: RS-485 drives RTS")
+	}
+	for _, d := range []struct {
+		name string
+		v    time.Duration
+	}{{"SerialRS485.DelayRtsBeforeSend", rs485.DelayRtsBeforeSend}, {"SerialRS485.DelayRtsAfterSend", rs485.DelayRtsAfterSend}} {
+		if d.v < 0 || d.v > serial.MaxRS485Delay {
+			return newConfigurationError(d.name, fmt.Sprintf("%v is outside 0..%v", d.v, serial.MaxRS485Delay))
+		}
+	}
+	return nil
 }
 
 // ValidateConfig checks the configuration for errors without creating a
@@ -789,8 +853,12 @@ func (mc *Client) open(ctx context.Context) error {
 		ResyncSuspect: mc.resyncSuspect(),
 		Reporter:      mc.connReporter,
 
-		Defer:        mc.defersObservations(),
-		OnDropped:    mc.observationsDropped,
+		Defer:     mc.defersObservations(),
+		OnDropped: mc.observationsDropped,
+
+		SecurityDropped:   &mc.securityEventsDropped,
+		OnSecurityDropped: mc.securityObservationsDropped,
+
 		DialBound:    mc.dialBound(),
 		Gate:         mc.gate,
 		AppTransport: mc.conf.Dialer != nil,
@@ -1052,6 +1120,27 @@ func (mc *Client) tlsConfig() *tls.Config {
 	return c
 }
 
+// SerialPort returns the serial port of an rtu:// or ascii:// client while it
+// is open, and nil otherwise: another transport, or no connection open. It is
+// there to read the port's state when a request failed — its modem lines
+// (serial.ModemLines) or the errors its receiver flagged — and not to read,
+// write or close it: those take bytes from the client or end its connection.
+//
+// The port is the client's and is lent: it stays valid until the client's
+// connection closes (Close, or a failed request that ends the connection), and
+// a later Open opens a new port that SerialPort then returns. Calls on a port
+// the client has closed return go-serial's error for a closed port. Since
+// v1.34.0.
+func (mc *Client) SerialPort() serial.Port {
+	spw := mc.serial.Load()
+	if spw == nil {
+		return nil
+	}
+	spw.mu.Lock()
+	defer spw.mu.Unlock()
+	return spw.port
+}
+
 // dialSessionTransport dials and returns a new internal transport for the session engine.
 // Safe to call without mc.lock because it only reads immutable config fields set at construction time.
 func (mc *Client) dialSessionTransport(ctx context.Context) (session.Transport[*adu.Request, *adu.Response], error) {
@@ -1066,10 +1155,13 @@ func (mc *Client) dialSessionTransport(ctx context.Context) (session.Transport[*
 
 			VerifySettings:   mc.conf.SerialVerifySettings,
 			UncheckedAddress: mc.conf.SerialUncheckedAddress,
+			FlowControl:      mc.conf.SerialFlowControl,
+			RS485:            mc.conf.SerialRS485,
 		})
 		if err := spw.Open(); err != nil {
 			return nil, err
 		}
+		mc.serial.Store(spw)
 		rt := inttrans.NewRTU(
 			spw, mc.endpoint, mc.conf.Speed, mc.conf.Timeout,
 			newLogger(fmt.Sprintf("rtu-transport(%s)", mc.endpoint), mc.conf.Logger))
@@ -1109,10 +1201,13 @@ func (mc *Client) dialSessionTransport(ctx context.Context) (session.Transport[*
 
 			VerifySettings:   mc.conf.SerialVerifySettings,
 			UncheckedAddress: mc.conf.SerialUncheckedAddress,
+			FlowControl:      mc.conf.SerialFlowControl,
+			RS485:            mc.conf.SerialRS485,
 		})
 		if err := spw.Open(); err != nil {
 			return nil, err
 		}
+		mc.serial.Store(spw)
 		at := inttrans.NewASCII(
 			spw, mc.conf.Timeout,
 			newLogger(fmt.Sprintf("ascii-transport(%s)", mc.endpoint), mc.conf.Logger))
@@ -1287,12 +1382,14 @@ func (mc *Client) Close() error {
 // application's code. Called from a callback (inside), it does not wait, as
 // the callback may run on one of the lanes: it counts the lanes that have
 // not delivered them yet.
+//
+// The lanes are taken in turn, and the mark of each is taken once the one
+// before it has delivered (or the bound has passed): what the lane of
+// ClientConnectionMetrics hands to the failure lane while Close waits for it
+// (the failure of an observer that does not return normally) is waited for
+// too (since v1.34.0, when that failure moved to the failure lane).
 func (mc *Client) settleLanes(deadline time.Time, inside bool) {
 	lanes := [...]*lane.Lane{mc.connReporter.Lane(), mc.failureLane, mc.sessionLane}
-	var marks [len(lanes)]uint64
-	for i, l := range lanes {
-		marks[i] = l.Mark()
-	}
 	var expired <-chan time.Time
 	if !inside {
 		t := time.NewTimer(time.Until(deadline))
@@ -1301,8 +1398,8 @@ func (mc *Client) settleLanes(deadline time.Time, inside bool) {
 	} else {
 		expired = closedTime
 	}
-	for i, l := range lanes {
-		reached := l.Reached(marks[i])
+	for _, l := range lanes {
+		reached := l.Reached(l.Mark())
 		select {
 		case <-reached:
 			continue
@@ -1379,8 +1476,21 @@ type ClientInfo struct {
 	// v1.32.0 it also counts the failures of a Config.Dialer connection's
 	// methods the failure log dropped (16 wait at most to be logged; each
 	// such loss is logged too), and every loss is counted when it happens,
-	// not once the callback that holds the lane returns.
+	// not once the callback that holds the lane returns. It is the total of
+	// every loss: the ones counted in SecurityEventsDropped are counted here
+	// too.
 	EventsDropped uint64
+	// SecurityEventsDropped counts, since New, the security observations
+	// the client dropped: the connection events ClientConnectionMetrics was
+	// too busy to take (256 wait at most), and the TLSHandshakeMetrics and
+	// ResponseAnomalyMetrics reports beyond the 64 one request can keep while
+	// it holds its connection. Each loss is counted when it happens and
+	// logged at warning level, off the goroutine that delivers the
+	// connection events. Log entries and ordinary metrics have capacity of
+	// their own and never take the places of these observations (see
+	// OBSERVABILITY.md, "Security-event capacity"). EventsDropped includes
+	// them. Since v1.34.0.
+	SecurityEventsDropped uint64
 	// AbandonedDial is true while a re-dial of the single connection runs
 	// that no request waits for any more: the request that started it stopped
 	// waiting at its context or at Config.DialTimeout, and Config.Dialer or
@@ -1448,6 +1558,8 @@ type ClientInfo struct {
 // It is safe for concurrent use.
 func (mc *Client) Info() ClientInfo {
 	dials := mc.gate.Abandoned()
+	// Loaded once: EventsDropped is never below SecurityEventsDropped.
+	securityDropped := mc.securityEventsDropped.Load()
 	mc.lock.Lock()
 	defer mc.lock.Unlock()
 	return ClientInfo{
@@ -1459,12 +1571,13 @@ func (mc *Client) Info() ClientInfo {
 
 		MetricsExtensions: mc.metricsExtensions(),
 
-		EventsDropped:       mc.eventsDropped.Load(),
-		AbandonedDial:       dials > 0,
-		AbandonedDials:      dials,
-		AbandonedDialsTotal: mc.gate.AbandonedTotal(),
-		AbandonedConns:      int(mc.abandonedConns.Load()),
-		AbandonedConnsTotal: mc.abandonedConnsTotal.Load(),
+		EventsDropped:         mc.eventsDropped.Load() + securityDropped,
+		SecurityEventsDropped: securityDropped,
+		AbandonedDial:         dials > 0,
+		AbandonedDials:        dials,
+		AbandonedDialsTotal:   mc.gate.AbandonedTotal(),
+		AbandonedConns:        int(mc.abandonedConns.Load()),
+		AbandonedConnsTotal:   mc.abandonedConnsTotal.Load(),
 
 		AbandonedRequests: mc.abandonedRequests.Load(),
 		AbandonedCloses:   mc.abandonedCloses.Load(),
